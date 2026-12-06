@@ -55,6 +55,24 @@ using executorch::runtime::LoadBackendOptionsMap;
 
 namespace {
 
+Module::LoadMode toEtLoadMode(LoadMode mode) {
+  switch (mode) {
+    case LoadMode::File:
+      return Module::LoadMode::File;
+    case LoadMode::Mmap:
+      return Module::LoadMode::Mmap;
+    case LoadMode::MmapUseMlock:
+      return Module::LoadMode::MmapUseMlock;
+    case LoadMode::MmapUseMlockIgnoreErrors:
+      return Module::LoadMode::MmapUseMlockIgnoreErrors;
+    case LoadMode::MmapUseMadvise:
+      return Module::LoadMode::MmapUseMadvise;
+    default:
+      throw std::invalid_argument(
+          "EtRuntime: unrecognized LoadMode (" + std::to_string(static_cast<int>(mode)) + ")");
+  }
+}
+
 void validateProfilingConfig(const ProfilingConfig& config) {
   if (!config.enabled) {
     if (config.profilingLevel != ProfilingLevel::AllEvents ||
@@ -251,7 +269,7 @@ struct RuntimeState {
   std::vector<uint8_t> lastDump;
 
 #ifdef ET_HAVE_DEVTOOLS
-  RuntimeState(const std::string& path, const ProfilingConfig& config)
+  RuntimeState(const std::string& path, const ProfilingConfig& config, Module::LoadMode loadMode)
       : etdumpStaticBuffer(config.enabled ? config.etdumpBufferBytes : 0),
         debugMemoryBuffer(
             (config.enabled && config.dataSink == DataSinkMode::MemoryBuffer)
@@ -262,7 +280,7 @@ struct RuntimeState {
         delegateFilter(makeDelegateFilter(config)),
         module(
             path,
-            Module::LoadMode::File,
+            loadMode,
             makeTracer(
                 config,
                 etdumpStaticBuffer,
@@ -270,8 +288,8 @@ struct RuntimeState {
                 fileDataSink.get(),
                 delegateFilter.get())) {}
 #else
-  RuntimeState(const std::string& path, const ProfilingConfig&)
-      : module(path, Module::LoadMode::File, nullptr) {}
+  RuntimeState(const std::string& path, const ProfilingConfig&, Module::LoadMode loadMode)
+      : module(path, loadMode, nullptr) {}
 #endif
 };
 
@@ -340,18 +358,27 @@ bool isBackendAvailable(const char* name) {
 
 }  // namespace
 
-EtRuntime::EtRuntime(const std::string& ptePath, int workspaceSharingMode, bool traceEvents)
-    : EtRuntime(ptePath, workspaceSharingMode, [&] {
-        ProfilingConfig cfg;
-        cfg.enabled = traceEvents;
-        return cfg;
-      }()) {}
+EtRuntime::EtRuntime(
+    const std::string& ptePath, int workspaceSharingMode, bool traceEvents, LoadMode loadMode)
+    : EtRuntime(
+          ptePath,
+          workspaceSharingMode,
+          [&] {
+            ProfilingConfig cfg;
+            cfg.enabled = traceEvents;
+            return cfg;
+          }(),
+          loadMode) {}
 
 EtRuntime::EtRuntime(
-    const std::string& ptePath, int workspaceSharingMode, const ProfilingConfig& profiling)
+    const std::string& ptePath,
+    int workspaceSharingMode,
+    const ProfilingConfig& profiling,
+    LoadMode loadMode)
     : state_([&] {
+        const auto etLoadMode = toEtLoadMode(loadMode);
         validateProfilingConfig(profiling);
-        return std::make_unique<RuntimeState>(ptePath, profiling);
+        return std::make_unique<RuntimeState>(ptePath, profiling, etLoadMode);
       }()) {
 #ifdef ET_HAVE_DEVTOOLS
   if (profiling.enabled) {

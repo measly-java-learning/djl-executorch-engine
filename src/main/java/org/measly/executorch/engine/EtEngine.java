@@ -56,6 +56,29 @@ public final class EtEngine extends Engine {
     public static final String WORKSPACE_SHARING_MODE_PROPERTY = EtWorkspaceSharing.PROPERTY;
 
     /**
+     * DJL per-model option key controlling how ExecuTorch loads the {@code .pte} file from disk,
+     * e.g. {@code Criteria.optOption(EtEngine.LOAD_MODE_OPTION, "mmap_madvise")}. Accepted values
+     * are {@code file}, {@code mmap}, {@code mmap_mlock}, {@code mmap_mlock_ignore_errors}, or
+     * {@code mmap_madvise} (case-insensitive, trimmed). Precedence is this option, then {@link
+     * #LOAD_MODE_PROPERTY}, then {@code file}. An unrecognized option value fails the model load;
+     * an unrecognized property value WARNs and is ignored.
+     *
+     * <p>{@code mmap} and {@code mmap_madvise} avoid copying the entire {@code .pte} into private
+     * heap memory and allow multiple model instances to share clean OS page-cache weight pages;
+     * note that callers must not truncate or overwrite an mmapped {@code .pte} file in place while
+     * the model is loaded.
+     */
+    public static final String LOAD_MODE_OPTION = EtLoadMode.OPTION_KEY;
+
+    /**
+     * JVM-wide default for models that do not carry {@link #LOAD_MODE_OPTION}, e.g. {@code
+     * -Dai.djl.executorch.load_mode=mmap_madvise}. Accepted values are {@code file}, {@code mmap},
+     * {@code mmap_mlock}, {@code mmap_mlock_ignore_errors}, or {@code mmap_madvise}. An
+     * unrecognized property value WARNs and falls back to {@code file}.
+     */
+    public static final String LOAD_MODE_PROPERTY = EtLoadMode.PROPERTY;
+
+    /**
      * DJL per-model option enabling ExecuTorch event tracing for one model, e.g. {@code
      * Criteria.optOption(EtEngine.PROFILING_OPTION, "true")}. Accepted values are {@code true} and
      * {@code false}; anything else fails the load.
