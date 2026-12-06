@@ -54,16 +54,27 @@ int main(int argc, char** argv) {
 
   MethodMeta meta;  // filled by the first load; identical across loads
   for (int it = 0; it < outerIters; ++it) {
-    // Alternate so one run covers both the traced and untraced load/destroy paths. The pull is
-    // what this arm exists for: get_etdump_data() returns a caller-owned buffer that etDump()
-    // copies and frees, and a mistake there leaks the whole dump per iteration.
-    const bool trace =
+    // Cycle across untraced, dynamic ETDump, and bounded static ETDump + MemoryBuffer debug sink
+    // so every allocation/free path (including the static-buffer non-free guard and BufferDataSink)
+    // is exercised under ASan/LSan/UBSan.
+    ProfilingConfig profCfg;
+    const int mode =
 #ifdef ET_HAVE_DEVTOOLS
-        (it % 2) == 1;
+        (it % 3);
 #else
-        false;  // non-devtools builds stay a pure untraced run; traceEvents=true throws there
+        0;  // non-devtools builds stay a pure untraced run; profiling throws there
 #endif
-    EtRuntime rt(pte, -1, trace);
+    if (mode == 1) {
+      profCfg.enabled = true;
+    } else if (mode == 2) {
+      profCfg.enabled = true;
+      profCfg.etdumpBufferBytes = 262144;
+      profCfg.debugLogLevel = DebugLogLevel::ProgramOutputs;
+      profCfg.dataSink = DataSinkMode::MemoryBuffer;
+      profCfg.debugBufferBytes = 65536;
+    }
+    const bool trace = profCfg.enabled;
+    EtRuntime rt(pte, -1, profCfg);
     meta = rt.methodMeta();
 
     std::vector<std::vector<uint8_t>> buffers(meta.numInputs);

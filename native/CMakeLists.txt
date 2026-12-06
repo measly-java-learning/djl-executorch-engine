@@ -246,7 +246,10 @@ else()
 endif()
 
 # --- JNIEnv-free core: shared by the .so, the units, and the leak harness ---
-add_library(et_runtime STATIC ${CMAKE_CURRENT_SOURCE_DIR}/core/et_runtime.cpp)
+add_library(et_runtime STATIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/core/et_runtime.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/core/et_data_sink.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/core/et_profiling_tracer.cpp)
 target_include_directories(et_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/core)
 set_target_properties(et_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Bare target names; backend/ops self-whole-archive — link plainly. PUBLIC so consumers inherit.

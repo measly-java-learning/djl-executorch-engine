@@ -71,6 +71,68 @@ inline std::string nameSuffix(const MethodMeta& meta, size_t i) {
 struct ForwardState;  // pimpl
 struct RuntimeState;  // pimpl
 
+// Platform tick-to-nanosecond conversion factor from ExecuTorch's PAL:
+//   nanoseconds = ticks * numerator / denominator
+struct TickRatio {
+  uint64_t numerator = 1;
+  uint64_t denominator = 1;
+};
+
+// Cumulative per-operator (or per-delegate) timing aggregate captured non-destructively while
+// profiling is active. Intended for cold-path monitoring (EtEngineStats / JMX).
+struct OpTiming {
+  std::string name;
+  bool isDelegate = false;
+  uint64_t callCount = 0;
+  uint64_t totalNanos = 0;
+  uint64_t maxNanos = 0;
+};
+
+// Profiling verbosity level, matching executorch::runtime::EventTracerProfilingLevel.
+enum class ProfilingLevel : int {
+  AllEvents = 0,   // kProfileAllEvents (default)
+  MethodOnly = 1,  // kProfileMethodOnly (method-level timing without per-op events)
+};
+
+// Debug output capture level, matching executorch::runtime::EventTracerDebugLogLevel.
+// Values other than None require a DataSinkMode (MemoryBuffer or File).
+enum class DebugLogLevel : int {
+  None = 0,                 // kNoLogging (default)
+  ProgramOutputs = 1,       // kProgramOutputs
+  IntermediateOutputs = 2,  // kIntermediateOutputs
+};
+
+// Storage backend for ETDump debug blobs (tensor outputs logged under DebugLogLevel != None).
+enum class DataSinkMode : int {
+  None = 0,
+  MemoryBuffer = 1,  // Bounded in-memory BufferDataSink; pulled via EtRuntime::debugBuffer()
+  File = 2,          // Streaming BoundedFileDataSink; written to debugFilePath with optional cap
+};
+
+// Per-model profiling configuration. All sub-options require enabled == true.
+struct ProfilingConfig {
+  // Minimum non-zero static ETDump buffer size. ExecuTorch's ETDumpGen constructor hard-aborts
+  // (ET_CHECK_MSG: buffer.size() > 131520, etdump_flatcc.cpp:202) if a smaller static Span is
+  // supplied, so validateProfilingConfig() rejects anything in (0, kMinStaticEtdumpBufferBytes)
+  // with std::invalid_argument before ETDumpGen is ever constructed.
+  static constexpr size_t kMinStaticEtdumpBufferBytes = 131521;
+
+  bool enabled = false;
+  ProfilingLevel profilingLevel = ProfilingLevel::AllEvents;
+  DebugLogLevel debugLogLevel = DebugLogLevel::None;
+  // 0 = malloc-backed dynamic growth (default); > 0 = bounded static buffer passed to ETDumpGen.
+  size_t etdumpBufferBytes = 0;
+  DataSinkMode dataSink = DataSinkMode::None;
+  // MemoryBuffer: fixed buffer capacity in bytes (must be > 0).
+  // File: optional maximum file size cap in bytes (0 = uncapped).
+  size_t debugBufferBytes = 0;
+  // Required when dataSink == DataSinkMode::File.
+  std::string debugFilePath;
+  // Optional delegation intermediate-output allowlist (empty = log all delegate intermediates).
+  std::vector<std::string> delegateFilterNames;
+  std::vector<int32_t> delegateFilterIds;
+};
+
 // Owns the ExecuTorch EValue vector backing the views. RAII: dropping it ends the view lifetime.
 class ForwardResult {
  public:
@@ -107,6 +169,11 @@ class EtRuntime {
   // is worse than a failed load.
   explicit EtRuntime(const std::string& ptePath, int workspaceSharingMode = -1,
                      bool traceEvents = false);
+  // Rich profiling configuration overload. Validates config invariants before constructing Module
+  // (throws std::invalid_argument on inconsistent config, std::runtime_error when devtools is
+  // unavailable or the file sink cannot be opened).
+  EtRuntime(const std::string& ptePath, int workspaceSharingMode,
+            const ProfilingConfig& profiling);
   ~EtRuntime();
   EtRuntime(const EtRuntime&) = delete;
   EtRuntime& operator=(const EtRuntime&) = delete;
@@ -131,6 +198,16 @@ class EtRuntime {
   // builder's end sequence a second time, so the cached copy is a correctness guard, not an
   // optimization.
   std::vector<uint8_t> etDump();
+
+  // Captured debug tensor bytes when DataSinkMode::MemoryBuffer is configured; empty otherwise.
+  // Returns the slice [0 .. usedBytes) written so far.
+  std::vector<uint8_t> debugBuffer() const;
+
+  // Non-destructive profiling telemetry for monitoring (EtEngineStats / JMX). Never drains the
+  // ETDump buffer or mutates builder state.
+  size_t profileEventBlocks() const;
+  int64_t profileDebugBufferUsedBytes() const;
+  std::vector<OpTiming> profileOpTimings() const;
 
  private:
   std::unique_ptr<RuntimeState> state_;
@@ -174,6 +251,9 @@ int64_t xnnpackWorkspaceBytes();
 // actually record. Compile-time constant: the capability is a property of the linked runtime, not
 // of anything discoverable at run time.
 bool devtoolsAvailable();
+
+// Platform tick-to-nanosecond conversion factor reported by ExecuTorch's PAL.
+TickRatio ticksToNsRatio();
 
 // True if `ptePath`'s "forward" method is delegated to `backend` (e.g. "OpenvinoBackend").
 //

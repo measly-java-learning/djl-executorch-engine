@@ -47,6 +47,8 @@ static jmethodID g_ctor = nullptr;
 
 static jclass g_etMethodMetaClass = nullptr;
 static jmethodID g_metaCtor = nullptr;
+static jclass g_etOpTimingClass = nullptr;
+static jmethodID g_opTimingCtor = nullptr;
 static jclass g_stringClass = nullptr;
 
 static jclass g_byteBufferClass = nullptr;
@@ -131,6 +133,14 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
   if (g_metaCtor == nullptr) {
     return JNI_ERR;
   }
+  g_etOpTimingClass = cacheGlobalClass(env, "org/measly/executorch/jni/EtOpTiming");
+  if (g_etOpTimingClass == nullptr) {
+    return JNI_ERR;
+  }
+  g_opTimingCtor = env->GetMethodID(g_etOpTimingClass, "<init>", "(Ljava/lang/String;ZJJJ)V");
+  if (g_opTimingCtor == nullptr) {
+    return JNI_ERR;
+  }
   g_stringClass = cacheGlobalClass(env, "java/lang/String");
   if (g_stringClass == nullptr) {
     return JNI_ERR;
@@ -202,6 +212,104 @@ Java_org_measly_executorch_jni_EtNative_loadModule(
     // to prove the runtime spec reaches the XNNPACK backend.
     return reinterpret_cast<jlong>(new EtRuntime(
         p, static_cast<int>(workspaceSharingMode), profiling == JNI_TRUE));
+  } catch (const std::exception& e) {
+    throwJava(env, "EtRuntime load failed", &e);
+    return 0;
+  }
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_measly_executorch_jni_EtNative_loadModuleWithProfiling(
+    JNIEnv* env,
+    jclass,
+    jstring ptePath,
+    jint workspaceSharingMode,
+    jboolean profilingEnabled,
+    jint profilingLevel,
+    jint debugLogLevel,
+    jlong etdumpBufferBytes,
+    jint dataSinkMode,
+    jlong debugBufferBytes,
+    jstring debugFilePath,
+    jobjectArray delegateFilterNames,
+    jintArray delegateFilterIds) {
+  if (ptePath == nullptr) {
+    throwIllegalArgument(env, "ptePath must not be null");
+    return 0;
+  }
+  if (etdumpBufferBytes < 0) {
+    throwIllegalArgument(env, "etdumpBufferBytes must be >= 0");
+    return 0;
+  }
+  if (debugBufferBytes < 0) {
+    throwIllegalArgument(env, "debugBufferBytes must be >= 0");
+    return 0;
+  }
+  const char* path = env->GetStringUTFChars(ptePath, nullptr);
+  if (path == nullptr) {
+    return 0;
+  }
+  std::string p(path);
+  env->ReleaseStringUTFChars(ptePath, path);
+
+  measly::et::ProfilingConfig cfg;
+  cfg.enabled = (profilingEnabled == JNI_TRUE);
+  cfg.profilingLevel = static_cast<measly::et::ProfilingLevel>(profilingLevel);
+  cfg.debugLogLevel = static_cast<measly::et::DebugLogLevel>(debugLogLevel);
+  cfg.etdumpBufferBytes = static_cast<size_t>(etdumpBufferBytes);
+  cfg.dataSink = static_cast<measly::et::DataSinkMode>(dataSinkMode);
+  cfg.debugBufferBytes = static_cast<size_t>(debugBufferBytes);
+
+  if (debugFilePath != nullptr) {
+    const char* fp = env->GetStringUTFChars(debugFilePath, nullptr);
+    if (fp == nullptr) {
+      return 0;
+    }
+    cfg.debugFilePath.assign(fp);
+    env->ReleaseStringUTFChars(debugFilePath, fp);
+  }
+
+  if (delegateFilterNames != nullptr) {
+    const jsize n = env->GetArrayLength(delegateFilterNames);
+    cfg.delegateFilterNames.reserve(static_cast<size_t>(n));
+    for (jsize i = 0; i < n; ++i) {
+      auto elem = static_cast<jstring>(env->GetObjectArrayElement(delegateFilterNames, i));
+      if (env->ExceptionCheck()) {
+        return 0;
+      }
+      if (elem != nullptr) {
+        const char* s = env->GetStringUTFChars(elem, nullptr);
+        if (s == nullptr) {
+          env->DeleteLocalRef(elem);
+          return 0;
+        }
+        cfg.delegateFilterNames.emplace_back(s);
+        env->ReleaseStringUTFChars(elem, s);
+        env->DeleteLocalRef(elem);
+      }
+    }
+  }
+
+  if (delegateFilterIds != nullptr) {
+    const jsize n = env->GetArrayLength(delegateFilterIds);
+    if (n > 0) {
+      cfg.delegateFilterIds.resize(static_cast<size_t>(n));
+      std::vector<jint> tmp(static_cast<size_t>(n));
+      env->GetIntArrayRegion(delegateFilterIds, 0, n, tmp.data());
+      if (env->ExceptionCheck()) {
+        return 0;
+      }
+      for (jsize i = 0; i < n; ++i) {
+        cfg.delegateFilterIds[static_cast<size_t>(i)] = static_cast<int32_t>(tmp[static_cast<size_t>(i)]);
+      }
+    }
+  }
+
+  try {
+    return reinterpret_cast<jlong>(new EtRuntime(p, static_cast<int>(workspaceSharingMode), cfg));
+  } catch (const std::invalid_argument& e) {
+    env->ThrowNew(g_illegalArgumentExceptionClass, e.what());
+    return 0;
   } catch (const std::exception& e) {
     throwJava(env, "EtRuntime load failed", &e);
     return 0;
@@ -464,6 +572,125 @@ Java_org_measly_executorch_jni_EtNative_etDump(JNIEnv* env, jclass, jlong handle
 extern "C" JNIEXPORT jboolean JNICALL
 Java_org_measly_executorch_jni_EtNative_devtoolsAvailable(JNIEnv*, jclass) {
   return measly::et::devtoolsAvailable() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_org_measly_executorch_jni_EtNative_etDumpDebugBuffer(JNIEnv* env, jclass, jlong handle) {
+  if (handle == 0) {
+    throwIllegalState(env, "etDumpDebugBuffer() on a closed ExecuTorch model (native handle is 0)");
+    return nullptr;
+  }
+  auto* rt = reinterpret_cast<EtRuntime*>(handle);
+  std::vector<uint8_t> buf;
+  try {
+    buf = rt->debugBuffer();
+  } catch (const std::exception& e) {
+    throwJava(env, "etDumpDebugBuffer failed", &e);
+    return nullptr;
+  }
+  if (measly::et::exceedsJniByteArrayLimit(buf.size())) {
+    throwJava(env, "ETDump debug buffer exceeds the 2GB JNI array limit", nullptr);
+    return nullptr;
+  }
+  jbyteArray out = env->NewByteArray(static_cast<jsize>(buf.size()));
+  if (out == nullptr) {
+    return nullptr;
+  }
+  if (!buf.empty()) {
+    env->SetByteArrayRegion(
+        out, 0, static_cast<jsize>(buf.size()), reinterpret_cast<const jbyte*>(buf.data()));
+  }
+  return out;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_measly_executorch_jni_EtNative_profileEventBlocks(JNIEnv* env, jclass, jlong handle) {
+  if (handle == 0) {
+    throwIllegalState(env, "profileEventBlocks() on a closed ExecuTorch model (native handle is 0)");
+    return -1;
+  }
+  auto* rt = reinterpret_cast<EtRuntime*>(handle);
+  try {
+    return static_cast<jlong>(rt->profileEventBlocks());
+  } catch (const std::exception& e) {
+    throwJava(env, "profileEventBlocks failed", &e);
+    return -1;
+  }
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_measly_executorch_jni_EtNative_profileDebugBufferUsedBytes(
+    JNIEnv* env, jclass, jlong handle) {
+  if (handle == 0) {
+    throwIllegalState(
+        env, "profileDebugBufferUsedBytes() on a closed ExecuTorch model (native handle is 0)");
+    return -1;
+  }
+  auto* rt = reinterpret_cast<EtRuntime*>(handle);
+  try {
+    return static_cast<jlong>(rt->profileDebugBufferUsedBytes());
+  } catch (const std::exception& e) {
+    throwJava(env, "profileDebugBufferUsedBytes failed", &e);
+    return -1;
+  }
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_org_measly_executorch_jni_EtNative_profileOpTimings(JNIEnv* env, jclass, jlong handle) {
+  if (handle == 0) {
+    throwIllegalState(env, "profileOpTimings() on a closed ExecuTorch model (native handle is 0)");
+    return nullptr;
+  }
+  auto* rt = reinterpret_cast<EtRuntime*>(handle);
+  std::vector<measly::et::OpTiming> timings;
+  try {
+    timings = rt->profileOpTimings();
+  } catch (const std::exception& e) {
+    throwJava(env, "profileOpTimings failed", &e);
+    return nullptr;
+  }
+  const jsize n = static_cast<jsize>(timings.size());
+  jobjectArray out = env->NewObjectArray(n, g_etOpTimingClass, nullptr);
+  if (out == nullptr) {
+    return nullptr;
+  }
+  for (jsize i = 0; i < n; ++i) {
+    const auto& t = timings[static_cast<size_t>(i)];
+    jstring jname = env->NewStringUTF(t.name.c_str());
+    if (jname == nullptr) {
+      return nullptr;
+    }
+    jobject elem = env->NewObject(
+        g_etOpTimingClass,
+        g_opTimingCtor,
+        jname,
+        t.isDelegate ? JNI_TRUE : JNI_FALSE,
+        static_cast<jlong>(t.callCount),
+        static_cast<jlong>(t.totalNanos),
+        static_cast<jlong>(t.maxNanos));
+    env->DeleteLocalRef(jname);
+    if (elem == nullptr) {
+      return nullptr;
+    }
+    env->SetObjectArrayElement(out, i, elem);
+    env->DeleteLocalRef(elem);
+    if (env->ExceptionCheck()) {
+      return nullptr;
+    }
+  }
+  return out;
+}
+
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_org_measly_executorch_jni_EtNative_ticksToNsRatio(JNIEnv* env, jclass) {
+  const measly::et::TickRatio ratio = measly::et::ticksToNsRatio();
+  jlongArray out = env->NewLongArray(2);
+  if (out == nullptr) {
+    return nullptr;
+  }
+  jlong vals[2] = {static_cast<jlong>(ratio.numerator), static_cast<jlong>(ratio.denominator)};
+  env->SetLongArrayRegion(out, 0, 2, vals);
+  return out;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
