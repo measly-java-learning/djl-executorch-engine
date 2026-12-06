@@ -138,7 +138,7 @@ Verified on real hardware at pin v1.4.1-3, not inferred from the pin's contents:
 | `linux-x86_64` | `devtools`, `event_tracer=on` | native QA (ASan/LSan/UBSan), UBSan JNI gate, `ET_RUNTIME_VARIANT=logging` negative-arm CI gate, JVM suite + `openvinoTest` |
 | `linux-aarch64` | `devtools`, `event_tracer=on` | native QA (ASan/LSan/UBSan), `ProfilingIT` + `openvinoUnsupportedTest` in CI |
 | `windows-x86_64` | `devtools` (static `/MT` row), `event_tracer=on` | MSVC build, static-CRT gate, Catch2 QA, `ProfilingIT` + `openvinoTest` in CI |
-| `macos-arm64` (`v1.6.0-1`) | `devtools`, `event_tracer=on` | Apple clang build, minos 14.0 / arm64 gate PASS; native QA (ASan/UBSan) 59 passed + 2 OpenVINO skips / 277 assertions, leak harness 3/3 (untraced + dynamic + static/debug-sink); full JVM `check` + `leakTest` + `oomTest` + `openvinoUnsupportedTest` + `:example:runProfilingExample` green |
+| `macos-arm64` (`v1.6.0-1`) | `devtools`, `event_tracer=on` | Apple clang build, minos 14.0 / arm64 gate PASS; native QA (ASan/UBSan) 59 passed + 2 OpenVINO skips / 277 assertions, leak harness 3/3 (untraced + dynamic + static/debug-sink); full JVM `check` + `leakTest` + `oomTest` + `openvinoUnsupportedTest` + `:example:runProfilingExample` green; MobileNetV2 ETRecord ↔ ETDump `Inspector` tabular correlation verified on `executorch==1.6.0` |
 
 Windows mattered most, because it is the only platform that can prove the ETDump buffer is released
 correctly: `get_etdump_data()` returns an aligned allocation, and flatcc allocates with
@@ -176,96 +176,27 @@ deliberately use committed fixtures. Run it **once per pin bump** (see below). T
 **1. Export the model with its ETRecord** (from the repo root):
 
 ```bash
-cd example/build/models
-uv run ../../../tools/scripts/export_mobilenet.py --etrecord
+./gradlew :example:exportModelsWithEtRecord
 ```
 
-**2. Run several forwards with profiling on and write the dump.** Add the option to the model's
-`Criteria` and pull the bytes (a pass-through translator like the repo's `AddOutputTranslator` is
-all the engine's general path needs; your app's own translator works unchanged — profiling is
-orthogonal to it):
+This writes `mobilenet_v2.pte` and `mobilenet_v2.etrecord` into `example/build/models/`.
 
-```java
-// DumpProfiledModel.java — run a few forwards, then write mobilenet_v2.etdump.
-import ai.djl.ndarray.NDArray;
-import ai.djl.ndarray.NDList;
-import ai.djl.ndarray.NDManager;
-import ai.djl.ndarray.types.Shape;
-import ai.djl.inference.Predictor;
-import ai.djl.repository.zoo.Criteria;
-import ai.djl.repository.zoo.ZooModel;
-import ai.djl.translate.Batchifier;
-import ai.djl.translate.Translator;
-import ai.djl.translate.TranslatorContext;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import org.measly.executorch.engine.EtEngine;
-import org.measly.executorch.engine.EtModel;
+**2. Run several forwards with profiling on and write the dump:**
 
-public class DumpProfiledModel {
-    public static void main(String[] args) throws Exception {
-        try (NDManager manager = NDManager.newBaseManager()) {
-            NDArray input = manager.zeros(new Shape(1, 3, 224, 224));
-            try (ZooModel<NDList, NDArray> model =
-                            Criteria.builder()
-                                    .setTypes(NDList.class, NDArray.class)
-                                    .optEngine("ExecuTorch")
-                                    .optModelPath(Path.of("mobilenet_v2.pte"))
-                                    .optOption(EtEngine.PROFILING_OPTION, "true")
-                                    .optTranslator(
-                                            new Translator<NDList, NDArray>() {
-                                                @Override
-                                                public NDList processInput(
-                                                        TranslatorContext ctx, NDList input) {
-                                                    return input;
-                                                }
-
-                                                @Override
-                                                public NDArray processOutput(
-                                                        TranslatorContext ctx, NDList list) {
-                                                    return list.singletonOrThrow();
-                                                }
-
-                                                @Override
-                                                public Batchifier getBatchifier() {
-                                                    return null;
-                                                }
-                                            })
-                                    .build()
-                                    .loadModel();
-                    Predictor<NDList, NDArray> predictor = model.newPredictor()) {
-                for (int i = 0; i < 10; i++) {
-                    predictor.predict(new NDList(input));
-                }
-                byte[] dump = ((EtModel) model.getWrappedModel()).etDump();
-                Files.write(Path.of("mobilenet_v2.etdump"), dump);
-            }
-        }
-    }
-}
+```bash
+./gradlew :example:runProfilingExample --args="example/build/models mobilenet_v2 1,3,224,224 10"
 ```
+
+This prints the in-process Java operator/delegate table and writes `mobilenet_v2.etdump` (plus
+`mobilenet_v2.trace.json` for Perfetto UI) into `example/build/profile/`.
 
 **3. Inspect.** The Inspector ships in the `executorch` PyPI package (`executorch.devtools`); run
 the same executorch version as the pinned runtime (`EtEngine.EXECUTORCH_VERSION`, currently
-`1.6.0`), because the ETDump schema is a compatibility surface across versions:
+`1.6.0`), because the ETDump schema is a compatibility surface across versions (note the keyword
+argument is `etrecord=`, not `etrecord_path=`):
 
 ```bash
-uv run --python 3.11 --with executorch==1.6.0 python inspect_etdump.py
-```
-
-with `inspect_etdump.py`:
-
-```python
-from executorch.devtools import Inspector
-
-inspector = Inspector(
-    etdump_path="mobilenet_v2.etdump",
-    etrecord_path="mobilenet_v2.etrecord",
-)
-for block in inspector.event_blocks:
-    print(block.name)
-    for event in block.events:
-        print(f"  {event.name}: {event.duration_ms:.3f} ms")
+uv run --python 3.12 --with executorch==1.6.0 python -c 'from executorch.devtools import Inspector; Inspector(etdump_path="example/build/profile/mobilenet_v2.etdump", etrecord="example/build/models/mobilenet_v2.etrecord").print_data_tabular()'
 ```
 
 Events attribute to graph ops only because the ETRecord was emitted; without it the Inspector still
