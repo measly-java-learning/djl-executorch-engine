@@ -6,6 +6,9 @@ import ai.djl.ndarray.NDManager;
 import ai.djl.ndarray.types.DataType;
 import org.measly.executorch.jni.EtMethodMeta;
 import org.measly.executorch.jni.EtNative;
+import org.measly.executorch.profiling.EtDumpParser;
+import org.measly.executorch.profiling.EtDumpReport;
+import org.measly.executorch.profiling.EtProfilingConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -51,8 +54,9 @@ public class EtModel extends BaseModel {
         int workspaceSharingMode =
                 EtWorkspaceSharing.resolve(options, System.getProperty(EtWorkspaceSharing.PROPERTY));
         // Per-model, like the sharing mode: resolved fresh on every load, nothing sealed. Throws
-        // IllegalArgumentException for a bad value, before anything irreversible happens.
-        boolean profiling = EtProfiling.resolve(options);
+        // IllegalArgumentException for any bad or inconsistent option, before anything irreversible.
+        EtProfilingConfig profilingConfig = EtProfilingConfig.fromOptions(options);
+        boolean profiling = profilingConfig.isEnabled();
         if (profiling && !EtNative.devtoolsAvailable()) {
             throw new UnsupportedOperationException(
                     "profiling requested but this platform's ExecuTorch runtime has no event tracer"
@@ -76,7 +80,35 @@ public class EtModel extends BaseModel {
         // calls Module::load_forward() unconditionally, so the XNNPACK setup cost lands in load,
         // not in the first forward.
         final long loadStartNanos = System.nanoTime();
-        long handle = EtNative.loadModule(modelFile.toString(), workspaceSharingMode, profiling);
+        long handle;
+        if (profiling) {
+            String[] filterNames =
+                    profilingConfig.getDelegateFilterNames().isEmpty()
+                            ? null
+                            : profilingConfig.getDelegateFilterNames().toArray(new String[0]);
+            int[] filterIds = null;
+            if (!profilingConfig.getDelegateFilterIds().isEmpty()) {
+                filterIds =
+                        profilingConfig.getDelegateFilterIds().stream()
+                                .mapToInt(Integer::intValue)
+                                .toArray();
+            }
+            handle =
+                    EtNative.loadModuleWithProfiling(
+                            modelFile.toString(),
+                            workspaceSharingMode,
+                            true,
+                            profilingConfig.getProfilingLevel().nativeCode(),
+                            profilingConfig.getDebugLogLevel().nativeCode(),
+                            profilingConfig.getEtdumpBufferBytes(),
+                            profilingConfig.getDataSinkMode(),
+                            profilingConfig.getDebugBufferBytes(),
+                            profilingConfig.getDebugFilePath(),
+                            filterNames,
+                            filterIds);
+        } else {
+            handle = EtNative.loadModule(modelFile.toString(), workspaceSharingMode, false);
+        }
         EtMethodMeta meta;
         try {
             meta = EtNative.methodMeta(handle);
@@ -139,6 +171,46 @@ public class EtModel extends BaseModel {
             return new byte[0];
         }
         return etBlock.etDump();
+    }
+
+    /**
+     * Pulls the finalized ETDump via {@link #etDump()} and parses it in-process into a structured
+     * {@link EtDumpReport} using this platform's PAL tick-to-nanosecond ratio.
+     *
+     * <p>Shares the exact drain and threading semantics of {@link #etDump()}: pulling drains the
+     * ETDump buffer, and callers may still access the raw ETDump bytes via {@link
+     * EtDumpReport#rawBytes()} for offline Python {@code Inspector} + ETRecord analysis.
+     *
+     * @return immutable parsed report, or {@link EtDumpReport#empty()} when unprofiled or no
+     *     forward has run
+     */
+    public EtDumpReport profileReport() {
+        byte[] dump = etDump();
+        if (dump.length == 0) {
+            return EtDumpReport.empty();
+        }
+        long[] ratio = EtNative.ticksToNsRatio();
+        long num = (ratio != null && ratio.length == 2 && ratio[0] > 0) ? ratio[0] : 1L;
+        long den = (ratio != null && ratio.length == 2 && ratio[1] > 0) ? ratio[1] : 1L;
+        return EtDumpParser.parse(dump, num, den);
+    }
+
+    /**
+     * Returns the debug tensor bytes captured in-memory when loaded with {@link
+     * EtEngine#PROFILING_DEBUG_BUFFER_BYTES_OPTION} (or {@link
+     * EtProfilingConfig.Builder#memoryDebugBuffer(long)}).
+     *
+     * <p>Empty when no in-memory debug buffer was configured, when using a file data sink, or once
+     * the model is closed.
+     *
+     * @return captured debug buffer bytes, never null
+     */
+    public byte[] etDumpDebugBuffer() {
+        EtSymbolBlock etBlock = (EtSymbolBlock) block;
+        if (etBlock == null || etBlock.isClosed()) {
+            return new byte[0];
+        }
+        return etBlock.etDumpDebugBuffer();
     }
 
     /**

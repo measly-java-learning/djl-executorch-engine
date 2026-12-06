@@ -199,6 +199,14 @@ public class EtSymbolBlock extends AbstractSymbolBlock implements AutoCloseable 
         }
     }
 
+    /** Captured in-memory debug buffer bytes, or empty once closed. */
+    byte[] etDumpDebugBuffer() {
+        synchronized (statsLock) {
+            final long h = handle;
+            return h == 0 ? new byte[0] : EtNative.etDumpDebugBuffer(h);
+        }
+    }
+
     /** Attaches the counters this block updates on each forward. Called once, at load. */
     void attachCounters(EtModelCounters counters) {
         this.counters = counters;
