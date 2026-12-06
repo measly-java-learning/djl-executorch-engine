@@ -1,0 +1,7 @@
+{
+  global:
+    JNI_OnLoad;
+    Java_org_measly_executorch_*;
+  local:
+    *;
+};
