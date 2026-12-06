@@ -267,13 +267,61 @@ distinction matters most for `stagingBytes`, which is legitimately `0` whenever 
 memory-planned — the ExecuTorch export default, and true of very nearly every `.pte` in practice.
 Unavailable values are excluded from the rollup totals rather than summed as negatives.
 
+## Profiling
+
+All four shipped platforms link ExecuTorch's `devtools` runtime variant, enabling per-model opt-in
+profiling without a separate artifact (`EtEngine.devtoolsAvailable()` is the capability contract).
+There is deliberately **no JVM-wide profiling property** — profiling is always an explicit decision
+at model load time.
+
+```java
+EtProfilingConfig profiling =
+        EtProfilingConfig.builder()
+                .etdumpBufferBytes(262_144L) // optional bounded static buffer (0 = dynamic growth)
+                .build();
+
+Criteria.Builder<float[], float[]> criteria =
+        Criteria.builder()
+                .setTypes(float[].class, float[].class)
+                .optEngine("ExecuTorch")
+                .optModelPath(modelDir)
+                .optModelName("conv")
+                .optTranslator(translator);
+profiling.applyTo(criteria);
+
+try (ZooModel<float[], float[]> model = criteria.build().loadModel();
+        Predictor<float[], float[]> predictor = model.newPredictor()) {
+    predictor.predict(input);
+    EtDumpReport report = ((EtModel) model.getWrappedModel()).profileReport();
+    System.out.println(report.formatTable());                        // in-process op + delegate timings
+    Files.writeString(Path.of("trace.json"), report.toChromeTraceJson()); // Perfetto UI
+    Files.write(Path.of("model.etdump"), report.rawBytes());         // Python Inspector + ETRecord
+}
+```
+
+- **In-process Java analysis (no Python required):** `EtModel.profileReport()` parses the ETDump
+  FlatBuffer directly with zero extra runtime dependencies, exposing per-operator and XNNPACK
+  delegate timings (`EtOpSummary`), memory allocations, debug tensor slices, an ASCII summary table
+  (`formatTable()`), and Perfetto-compatible Chrome Trace JSON (`toChromeTraceJson()`).
+- **Live non-destructive JMX visibility:** `EtModelStats` exposes `getProfileEventBlocks()`,
+  `getProfileDebugBufferUsedBytes()`, and `getOperatorTimings()` without draining the caller's ETDump.
+- **Advanced capture:** Supports `METHOD_ONLY` vs. `ALL_EVENTS` granularity, bounded static ETDump
+  buffers (`>= 131,521` bytes), intermediate/program output capture via an in-memory buffer
+  (`etDumpDebugBuffer()`) or streaming file sink (`fileDebugSink(...)`), and delegation intermediate
+  output filters.
+- **Runnable demo:** `./gradlew :example:runProfilingExample`. See [docs/profiling.md](docs/profiling.md)
+  for full details including offline Python `Inspector` + ETRecord graph-op correlation.
+
 ## API scope
 
-Two packages are the supported API, and changes to them follow semantic versioning:
+Three packages are the supported API, and changes to them follow semantic versioning:
 
 - **`org.measly.executorch.engine`** — `EtEngine`, `EtModel`, the stats types (`EtEngineStats`,
-  `EtStatsSnapshot`, `EtModelStats`, `EtEngineStatsMXBean`), `EtDataTypes`, `OpenVinoRuntime`, and
-  the DJL SPI types the framework instantiates on your behalf.
+  `EtStatsSnapshot`, `EtModelStats`, `EtOpTimingStats`, `EtEngineStatsMXBean`), `EtDataTypes`,
+  `OpenVinoRuntime`, and the DJL SPI types the framework instantiates on your behalf.
+- **`org.measly.executorch.profiling`** — `EtProfilingConfig`, `EtProfilingLevel`,
+  `EtDebugLogLevel`, `EtDumpParser`, `EtDumpReport`, `EtEventBlock`, `EtProfileEvent`,
+  `EtOpSummary`, `EtAllocationEvent`, `EtDebugEvent`, and `EtTensorDebugInfo`.
 - **`org.measly.executorch.translate`** — the `Translator` support types.
 
 **`org.measly.executorch.jni` is internal.** `EtNative`, `EtTensor`, and `EtMethodMeta` are `public`

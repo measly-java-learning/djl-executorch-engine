@@ -1,9 +1,9 @@
 # /// script
 # requires-python = ">=3.10,<3.13"
 # dependencies = [
-#   "torch==2.13.0",
-#   "torchvision==0.28.0",
-#   "executorch==1.4.1",
+#   "torch==2.15.0",
+#   "torchvision==0.29.2",
+#   "executorch==1.6.0",
 # ]
 #
 # [tool.uv.sources]
@@ -32,8 +32,8 @@ Writes into the current working directory:
 
 The .pte uses the general single-tensor path, so NO model_spec.json is emitted.
 
-Note on pins: executorch==1.4.1 requires torch>=2.13.0a0 (see its PyPI metadata) and
-torchvision==0.28.0 requires exactly torch==2.13.0, which fixes the trio. The
+Note on pins: executorch==1.6.0 pairs with torch==2.15.0 and torchvision==0.29.2, matching the
+engine's pinned runtime (EtEngine.EXECUTORCH_VERSION == 1.6.0). The
 `[tool.uv]` index override pulls torch/torchvision from the CPU-only wheel index
 (download.pytorch.org/whl/cpu) so this script doesn't drag in multi-GB CUDA dependencies -
 executorch itself still comes from the default PyPI index.

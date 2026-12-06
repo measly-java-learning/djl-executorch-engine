@@ -35,6 +35,35 @@ public final class EtNative {
     public static native long loadModule(String ptePath, int workspaceSharingMode, boolean profiling);
 
     /**
+     * Loads a .pte with full profiling configuration.
+     *
+     * @param ptePath path to the model file
+     * @param workspaceSharingMode XNNPACK workspace sharing: -1/0/1/2
+     * @param profilingEnabled attach an ETDump event tracer
+     * @param profilingLevel 0=AllEvents, 1=MethodOnly
+     * @param debugLogLevel 0=None, 1=ProgramOutputs, 2=IntermediateOutputs
+     * @param etdumpBufferBytes 0=dynamic malloc-backed, &gt;0=bounded static ETDump buffer size
+     * @param dataSinkMode 0=None, 1=MemoryBuffer, 2=File
+     * @param debugBufferBytes MemoryBuffer capacity or File max-bytes cap (0=uncapped for File)
+     * @param debugFilePath file path when dataSinkMode==2; null or empty otherwise
+     * @param delegateFilterNames optional delegate intermediate-output name allowlist; may be null
+     * @param delegateFilterIds optional delegate intermediate-output integer ID allowlist; may be null
+     * @return the native handle
+     */
+    public static native long loadModuleWithProfiling(
+            String ptePath,
+            int workspaceSharingMode,
+            boolean profilingEnabled,
+            int profilingLevel,
+            int debugLogLevel,
+            long etdumpBufferBytes,
+            int dataSinkMode,
+            long debugBufferBytes,
+            String debugFilePath,
+            String[] delegateFilterNames,
+            int[] delegateFilterIds);
+
+    /**
      * Loads a .pte with no event tracer attached.
      *
      * <p>Equivalent to {@link #loadModule(String, int, boolean) loadModule(ptePath,
@@ -59,8 +88,54 @@ public final class EtNative {
      */
     public static native byte[] etDump(long handle);
 
+    /**
+     * Captured debug tensor bytes when an in-memory debug buffer sink is configured; empty
+     * otherwise.
+     *
+     * @param handle the native handle
+     * @return the debug buffer bytes written so far, never null
+     * @throws IllegalStateException if {@code handle} is 0
+     */
+    public static native byte[] etDumpDebugBuffer(long handle);
+
+    /**
+     * Non-destructive count of ETDump event blocks currently buffered for this model.
+     *
+     * @param handle the native handle
+     * @return event block count (0 when unprofiled)
+     * @throws IllegalStateException if {@code handle} is 0
+     */
+    public static native long profileEventBlocks(long handle);
+
+    /**
+     * Non-destructive count of bytes used in the attached ETDump debug data sink, or {@code -1}
+     * when no debug sink is attached.
+     *
+     * @param handle the native handle
+     * @return used bytes or {@code -1}
+     * @throws IllegalStateException if {@code handle} is 0
+     */
+    public static native long profileDebugBufferUsedBytes(long handle);
+
+    /**
+     * Non-destructive cumulative per-operator (and per-delegate) timing aggregates since load.
+     *
+     * @param handle the native handle
+     * @return timing entries sorted by total time descending; empty array when unprofiled
+     * @throws IllegalStateException if {@code handle} is 0
+     */
+    public static native EtOpTiming[] profileOpTimings(long handle);
+
     /** @return true when this build links a runtime whose event tracer is compiled in */
     public static native boolean devtoolsAvailable();
+
+    /**
+     * Platform tick-to-nanosecond conversion factor reported by ExecuTorch's PAL:
+     * {@code nanos = ticks * ratio[0] / ratio[1]}.
+     *
+     * @return a 2-element array {@code {numerator, denominator}}
+     */
+    public static native long[] ticksToNsRatio();
 
     /**
      * Reads the static I/O metadata ExecuTorch captured for {@code forward} at load time.

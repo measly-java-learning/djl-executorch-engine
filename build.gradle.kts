@@ -407,7 +407,7 @@ mavenPublishing {
         name.set("DJL ExecuTorch Engine")
         description.set("Enable use of ExecuTorch (PTE) models within DJL")
         inceptionYear.set("2026")
-        url.set("https://github.com/corey-cole/djl-executorch-engine")
+        url.set("https://github.com/measly-java-learning/djl-executorch-engine")
         licenses {
             license {
                 name.set("The Apache License, Version 2.0")
@@ -422,9 +422,9 @@ mavenPublishing {
             }
         }
         scm {
-            url.set("https://github.com/corey-cole/djl-executorch-engine")
-            connection.set("scm:git:git://github.com/corey-cole/djl-executorch-engine.git")
-            developerConnection.set("scm:git:ssh://git@github.com/corey-cole/djl-executorch-engine.git")
+            url.set("https://github.com/measly-java-learning/djl-executorch-engine")
+            connection.set("scm:git:git://github.com/measly-java-learning/djl-executorch-engine.git")
+            developerConnection.set("scm:git:ssh://git@github.com/measly-java-learning/djl-executorch-engine.git")
         }
     }
 }

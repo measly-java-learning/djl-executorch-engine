@@ -30,12 +30,15 @@
 #include <executorch/runtime/backend/interface.h>
 #include <executorch/runtime/backend/options.h>
 #include <executorch/runtime/executor/method_meta.h>
+#include <executorch/runtime/platform/platform.h>
 #ifdef ET_HAVE_DEVTOOLS
+#include <executorch/devtools/etdump/data_sinks/buffer_data_sink.h>
 #include <executorch/devtools/etdump/etdump_flatcc.h>
-// Declares flatcc_builder_aligned_free, the deallocator paired with the allocator that produced
-// the buffer get_etdump_data() hands back. Carries its own extern "C" guard.
-#include <flatcc/flatcc_builder.h>
+#include "et_data_sink.h"
+#include "et_profiling_tracer.h"
 #endif
+
+#include <algorithm>
 
 #include "dtype_size.h"
 #include "et_probes.h"
@@ -50,14 +53,166 @@ using executorch::runtime::BackendOptions;
 using executorch::runtime::EValue;
 using executorch::runtime::LoadBackendOptionsMap;
 
+namespace {
+
+void validateProfilingConfig(const ProfilingConfig& config) {
+  if (!config.enabled) {
+    if (config.profilingLevel != ProfilingLevel::AllEvents ||
+        config.debugLogLevel != DebugLogLevel::None ||
+        config.etdumpBufferBytes != 0 ||
+        config.dataSink != DataSinkMode::None ||
+        config.debugBufferBytes != 0 ||
+        !config.debugFilePath.empty() ||
+        !config.delegateFilterNames.empty() ||
+        !config.delegateFilterIds.empty()) {
+      throw std::invalid_argument(
+          "EtRuntime: profiling sub-options were supplied while profiling is disabled");
+    }
+    return;
+  }
+#ifndef ET_HAVE_DEVTOOLS
+  throw std::runtime_error(
+      "EtRuntime: profiling requested but this build links a runtime with no event tracer "
+      "(devtools is not provisioned for this platform)");
+#else
+  if (config.profilingLevel != ProfilingLevel::AllEvents &&
+      config.profilingLevel != ProfilingLevel::MethodOnly) {
+    throw std::invalid_argument("EtRuntime: unrecognized ProfilingLevel");
+  }
+  if (config.debugLogLevel != DebugLogLevel::None &&
+      config.debugLogLevel != DebugLogLevel::ProgramOutputs &&
+      config.debugLogLevel != DebugLogLevel::IntermediateOutputs) {
+    throw std::invalid_argument("EtRuntime: unrecognized DebugLogLevel");
+  }
+  if (config.dataSink != DataSinkMode::None &&
+      config.dataSink != DataSinkMode::MemoryBuffer &&
+      config.dataSink != DataSinkMode::File) {
+    throw std::invalid_argument("EtRuntime: unrecognized DataSinkMode");
+  }
+  if (config.etdumpBufferBytes > 0 &&
+      config.etdumpBufferBytes < ProfilingConfig::kMinStaticEtdumpBufferBytes) {
+    throw std::invalid_argument(
+        "EtRuntime: etdumpBufferBytes must be 0 (dynamic) or at least " +
+        std::to_string(ProfilingConfig::kMinStaticEtdumpBufferBytes) +
+        " bytes (got " + std::to_string(config.etdumpBufferBytes) + ")");
+  }
+  if (config.debugLogLevel != DebugLogLevel::None &&
+      config.dataSink == DataSinkMode::None) {
+    throw std::invalid_argument(
+        "EtRuntime: debug output logging requires a DataSink (MemoryBuffer or File)");
+  }
+  if (config.dataSink == DataSinkMode::MemoryBuffer && config.debugBufferBytes == 0) {
+    throw std::invalid_argument(
+        "EtRuntime: MemoryBuffer data sink requires debugBufferBytes > 0");
+  }
+  if (config.dataSink == DataSinkMode::File && config.debugFilePath.empty()) {
+    throw std::invalid_argument(
+        "EtRuntime: File data sink requires a non-empty debugFilePath");
+  }
+#endif
+}
+
+#ifdef ET_HAVE_DEVTOOLS
+std::unique_ptr<executorch::etdump::BufferDataSink> makeBufferSink(
+    const ProfilingConfig& config, std::vector<uint8_t>& storage) {
+  if (!config.enabled || config.dataSink != DataSinkMode::MemoryBuffer) {
+    return nullptr;
+  }
+  auto created = executorch::etdump::BufferDataSink::create(
+      executorch::runtime::Span<uint8_t>(storage.data(), storage.size()));
+  if (!created.ok()) {
+    throw std::runtime_error("EtRuntime: failed to create BufferDataSink");
+  }
+  return std::make_unique<executorch::etdump::BufferDataSink>(std::move(*created));
+}
+
+std::unique_ptr<BoundedFileDataSink> makeFileSink(const ProfilingConfig& config) {
+  if (!config.enabled || config.dataSink != DataSinkMode::File) {
+    return nullptr;
+  }
+  return BoundedFileDataSink::open(config.debugFilePath, config.debugBufferBytes);
+}
+
+std::unique_ptr<DelegateOutputFilter> makeDelegateFilter(const ProfilingConfig& config) {
+  if (!config.enabled ||
+      (config.delegateFilterNames.empty() && config.delegateFilterIds.empty())) {
+    return nullptr;
+  }
+  return std::make_unique<DelegateOutputFilter>(
+      config.delegateFilterNames, config.delegateFilterIds);
+}
+
+executorch::runtime::EventTracerProfilingLevel toEtProfilingLevel(ProfilingLevel level) {
+  switch (level) {
+    case ProfilingLevel::MethodOnly:
+      return executorch::runtime::EventTracerProfilingLevel::kProfileMethodOnly;
+    case ProfilingLevel::AllEvents:
+    default:
+      return executorch::runtime::EventTracerProfilingLevel::kProfileAllEvents;
+  }
+}
+
+executorch::runtime::EventTracerDebugLogLevel toEtDebugLogLevel(DebugLogLevel level) {
+  switch (level) {
+    case DebugLogLevel::ProgramOutputs:
+      return executorch::runtime::EventTracerDebugLogLevel::kProgramOutputs;
+    case DebugLogLevel::IntermediateOutputs:
+      return executorch::runtime::EventTracerDebugLogLevel::kIntermediateOutputs;
+    case DebugLogLevel::None:
+    default:
+      return executorch::runtime::EventTracerDebugLogLevel::kNoLogging;
+  }
+}
+
+std::unique_ptr<executorch::runtime::EventTracer> makeTracer(
+    const ProfilingConfig& config,
+    std::vector<uint8_t>& staticEtdumpStorage,
+    executorch::etdump::BufferDataSink* bufferSink,
+    BoundedFileDataSink* fileSink,
+    DelegateOutputFilter* delegateFilter) {
+  if (!config.enabled) {
+    return nullptr;
+  }
+  executorch::runtime::Span<uint8_t> span =
+      staticEtdumpStorage.empty()
+          ? executorch::runtime::Span<uint8_t>(nullptr, static_cast<size_t>(0))
+          : executorch::runtime::Span<uint8_t>(
+                staticEtdumpStorage.data(), staticEtdumpStorage.size());
+  auto tracer = std::make_unique<EtProfilingTracer>(span);
+  tracer->set_event_tracer_profiling_level(toEtProfilingLevel(config.profilingLevel));
+  tracer->set_event_tracer_debug_level(toEtDebugLogLevel(config.debugLogLevel));
+  if (bufferSink != nullptr) {
+    tracer->setDataSink(bufferSink);
+  } else if (fileSink != nullptr) {
+    tracer->setDataSink(fileSink);
+  }
+  if (delegateFilter != nullptr) {
+    tracer->set_delegation_intermediate_output_filter(delegateFilter);
+  }
+  return tracer;
+}
+#endif  // ET_HAVE_DEVTOOLS
+
+}  // namespace
+
 struct RuntimeState {
+#ifdef ET_HAVE_DEVTOOLS
+  // Declared BEFORE `module` so C++ reverse-order destruction tears down Module (which owns
+  // EtProfilingTracer) before freeing the backing static ETDump buffer, debug buffer, data sinks,
+  // or delegate output filter whose raw pointers the tracer holds.
+  std::vector<uint8_t> etdumpStaticBuffer;
+  std::vector<uint8_t> debugMemoryBuffer;
+  std::unique_ptr<executorch::etdump::BufferDataSink> bufferDataSink;
+  std::unique_ptr<BoundedFileDataSink> fileDataSink;
+  std::unique_ptr<DelegateOutputFilter> delegateFilter;
+#endif
   Module module;
   MethodMeta meta;
   std::vector<std::unique_ptr<StagingSlot>> staging;
 #ifdef ET_HAVE_DEVTOOLS
   // Non-owning: the Module owns the tracer, because its constructor takes the unique_ptr. Null
   // when this runtime is not tracing.
-  executorch::etdump::ETDumpGen* tracer = nullptr;
+  EtProfilingTracer* tracer = nullptr;
 #endif
   // Set by etDump(), cleared by forward(). While set, the cached copy is returned instead of
   // finalizing an already-finalized builder.
@@ -67,8 +222,29 @@ struct RuntimeState {
   bool everForwarded = false;
   std::vector<uint8_t> lastDump;
 
-  RuntimeState(const std::string& path, std::unique_ptr<executorch::runtime::EventTracer> t)
-      : module(path, Module::LoadMode::File, std::move(t)) {}
+#ifdef ET_HAVE_DEVTOOLS
+  RuntimeState(const std::string& path, const ProfilingConfig& config)
+      : etdumpStaticBuffer(config.enabled ? config.etdumpBufferBytes : 0),
+        debugMemoryBuffer(
+            (config.enabled && config.dataSink == DataSinkMode::MemoryBuffer)
+                ? config.debugBufferBytes
+                : 0),
+        bufferDataSink(makeBufferSink(config, debugMemoryBuffer)),
+        fileDataSink(makeFileSink(config)),
+        delegateFilter(makeDelegateFilter(config)),
+        module(
+            path,
+            Module::LoadMode::File,
+            makeTracer(
+                config,
+                etdumpStaticBuffer,
+                bufferDataSink.get(),
+                fileDataSink.get(),
+                delegateFilter.get())) {}
+#else
+  RuntimeState(const std::string& path, const ProfilingConfig&)
+      : module(path, Module::LoadMode::File, nullptr) {}
+#endif
 };
 
 struct ForwardState {
@@ -135,27 +311,24 @@ bool isBackendAvailable(const char* name) {
   return false;
 }
 
-// Builds the tracer the Module will own, or nullptr. Kept out of the ctor body so the throw for an
-// unsupported runtime happens before any Module exists.
-std::unique_ptr<executorch::runtime::EventTracer> makeTracer(bool traceEvents) {
-  if (!traceEvents) return nullptr;
-#ifdef ET_HAVE_DEVTOOLS
-  return std::make_unique<executorch::etdump::ETDumpGen>();
-#else
-  throw std::runtime_error(
-      "EtRuntime: profiling requested but this build links a runtime with no event tracer "
-      "(devtools is not provisioned for this platform)");
-#endif
-}
-
 }  // namespace
 
 EtRuntime::EtRuntime(const std::string& ptePath, int workspaceSharingMode, bool traceEvents)
-    : state_(std::make_unique<RuntimeState>(ptePath, makeTracer(traceEvents))) {
+    : EtRuntime(ptePath, workspaceSharingMode, [&] {
+        ProfilingConfig cfg;
+        cfg.enabled = traceEvents;
+        return cfg;
+      }()) {}
+
+EtRuntime::EtRuntime(
+    const std::string& ptePath, int workspaceSharingMode, const ProfilingConfig& profiling)
+    : state_([&] {
+        validateProfilingConfig(profiling);
+        return std::make_unique<RuntimeState>(ptePath, profiling);
+      }()) {
 #ifdef ET_HAVE_DEVTOOLS
-  if (traceEvents) {
-    state_->tracer =
-        static_cast<executorch::etdump::ETDumpGen*>(state_->module.event_tracer());
+  if (profiling.enabled) {
+    state_->tracer = static_cast<EtProfilingTracer*>(state_->module.event_tracer());
   }
 #endif
   // Set even when this ctor later throws: the pool is captured by XNNPACK at runtime creation,
@@ -492,28 +665,64 @@ std::vector<uint8_t> EtRuntime::etDump() {
 #ifdef ET_HAVE_DEVTOOLS
   if (state_->tracer == nullptr) return {};
   if (!state_->everForwarded) return {};
-  if (state_->dumpFinalized) return state_->lastDump;
-  executorch::etdump::ETDumpResult result = state_->tracer->get_etdump_data();
-  state_->dumpFinalized = true;
-  state_->lastDump.clear();
-  if (result.buf != nullptr) {
-    if (result.size > 0) {
-      const auto* p = static_cast<const uint8_t*>(result.buf);
-      state_->lastDump.assign(p, p + result.size);
-    }
-    // Caller-owned: get_etdump_data() finalizes into a fresh ALIGNED allocation, so it must be
-    // released by flatcc's matching deallocator rather than by free(). flatcc says so itself: its
-    // aligned_free is a macro whose expansion depends on how the library was compiled, and
-    // flatcc_builder_aligned_free is the exported function that always resolves to the right one.
-    // On glibc both are free(), which is why upstream's own consumer
-    // (examples/devtools/example_runner) gets away with free() and why this is a no-op on Linux.
-    // Under MSVC flatcc allocates with _aligned_malloc, where free() is undefined behaviour.
-    //
-    // Freed whenever buf is non-null, not only when size > 0: a zero-length finalized buffer is
-    // still an allocation, and skipping it would leak the whole dump's arena.
-    flatcc_builder_aligned_free(result.buf);
+  if (state_->fileDataSink != nullptr) {
+    state_->fileDataSink->flush();
   }
+  if (state_->dumpFinalized) return state_->lastDump;
+  state_->lastDump = state_->tracer->drainEtDump();
+  state_->dumpFinalized = true;
   return state_->lastDump;
+#else
+  return {};
+#endif
+}
+
+std::vector<uint8_t> EtRuntime::debugBuffer() const {
+#ifdef ET_HAVE_DEVTOOLS
+  if (state_->bufferDataSink == nullptr) {
+    return {};
+  }
+  const size_t used = std::min(state_->bufferDataSink->get_used_bytes(), state_->debugMemoryBuffer.size());
+  return std::vector<uint8_t>(
+      state_->debugMemoryBuffer.begin(),
+      state_->debugMemoryBuffer.begin() + static_cast<std::ptrdiff_t>(used));
+#else
+  return {};
+#endif
+}
+
+size_t EtRuntime::profileEventBlocks() const {
+#ifdef ET_HAVE_DEVTOOLS
+  if (state_->tracer == nullptr) {
+    return 0;
+  }
+  return state_->tracer->eventBlockCount();
+#else
+  return 0;
+#endif
+}
+
+int64_t EtRuntime::profileDebugBufferUsedBytes() const {
+#ifdef ET_HAVE_DEVTOOLS
+  if (state_->tracer == nullptr) {
+    return -1;
+  }
+  auto* sink = state_->tracer->dataSink();
+  if (sink == nullptr) {
+    return -1;
+  }
+  return static_cast<int64_t>(sink->get_used_bytes());
+#else
+  return -1;
+#endif
+}
+
+std::vector<OpTiming> EtRuntime::profileOpTimings() const {
+#ifdef ET_HAVE_DEVTOOLS
+  if (state_->tracer == nullptr) {
+    return {};
+  }
+  return state_->tracer->snapshotOpTimings();
 #else
   return {};
 #endif
@@ -573,6 +782,11 @@ bool devtoolsAvailable() {
 #else
   return false;
 #endif
+}
+
+TickRatio ticksToNsRatio() {
+  const et_tick_ratio_t ratio = executorch::runtime::pal_ticks_to_ns_multiplier();
+  return TickRatio{ratio.numerator, ratio.denominator};
 }
 
 bool pteUsesBackend(const std::string& ptePath, const std::string& backend) {

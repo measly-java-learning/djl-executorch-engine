@@ -1,5 +1,9 @@
 package org.measly.executorch.engine;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
 /**
  * An immutable point-in-time view of one loaded model's counters and native footprint.
  *
@@ -28,6 +32,9 @@ public final class EtModelStats {
     private final long forwardCount;
     private final long forwardTotalNanos;
     private final long forwardMaxNanos;
+    private final long profileEventBlocks;
+    private final long profileDebugBufferUsedBytes;
+    private final List<EtOpTimingStats> operatorTimings;
 
     EtModelStats(
             String name,
@@ -38,7 +45,10 @@ public final class EtModelStats {
             long loadNanos,
             long forwardCount,
             long forwardTotalNanos,
-            long forwardMaxNanos) {
+            long forwardMaxNanos,
+            long profileEventBlocks,
+            long profileDebugBufferUsedBytes,
+            List<EtOpTimingStats> operatorTimings) {
         this.name = name;
         this.workspaceSharingMode = workspaceSharingMode;
         this.profiling = profiling;
@@ -48,6 +58,12 @@ public final class EtModelStats {
         this.forwardCount = forwardCount;
         this.forwardTotalNanos = forwardTotalNanos;
         this.forwardMaxNanos = forwardMaxNanos;
+        this.profileEventBlocks = profileEventBlocks;
+        this.profileDebugBufferUsedBytes = profileDebugBufferUsedBytes;
+        this.operatorTimings =
+                operatorTimings == null || operatorTimings.isEmpty()
+                        ? Collections.emptyList()
+                        : Collections.unmodifiableList(new ArrayList<>(operatorTimings));
     }
 
     /** @return the DJL model name */
@@ -109,5 +125,40 @@ public final class EtModelStats {
     /** @return the slowest single forward observed */
     public long getForwardMaxNanos() {
         return forwardMaxNanos;
+    }
+
+    /**
+     * Number of ETDump event blocks currently buffered in memory without draining the dump.
+     *
+     * <p>Returns {@code 0} when profiling is disabled, or {@code -1} when the model is closed or
+     * unreadable. A continuously growing figure on a long-lived profiled model indicates the owner
+     * is not draining via {@link EtModel#etDump()} / {@link EtModel#profileReport()}.
+     *
+     * @return currently buffered event block count, or {@code -1} if unavailable
+     */
+    public long getProfileEventBlocks() {
+        return profileEventBlocks;
+    }
+
+    /**
+     * Bytes currently written to the attached ETDump debug data sink (memory buffer or file), or
+     * {@code -1} when no debug data sink is configured or the model is closed.
+     *
+     * @return debug sink bytes used, or {@code -1} if unavailable
+     */
+    public long getProfileDebugBufferUsedBytes() {
+        return profileDebugBufferUsedBytes;
+    }
+
+    /**
+     * Live, non-destructive cumulative per-operator (and per-delegate) timing summaries recorded
+     * since load, sorted by total time descending. Empty when profiling is disabled or unavailable.
+     *
+     * <p>Reading this list never drains or mutates the model's ETDump buffer.
+     *
+     * @return unmodifiable list of per-operator timing summaries
+     */
+    public List<EtOpTimingStats> getOperatorTimings() {
+        return operatorTimings;
     }
 }

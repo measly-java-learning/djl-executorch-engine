@@ -69,6 +69,23 @@ runtimeOnly("org.measly:djl-executorch-engine:<version>") {
 
 Without it, loading an OpenVINO `.pte` fails with a message naming the missing artifact.
 
+## Run the profiling demo
+
+    ./gradlew :example:runProfilingExample
+
+Profiles the committed XNNPACK-delegated `native/spike/conv.pte` model with a bounded static ETDump
+buffer, prints live non-destructive `EtEngineStats.snapshot()` telemetry followed by an in-process
+operator/delegate breakdown table (`EtDumpReport.formatTable()`), and writes `conv.etdump` (for
+ExecuTorch's Python `Inspector`) plus `conv.trace.json` (loadable in
+[Perfetto UI](https://ui.perfetto.dev/)) into `example/build/profile/`.
+
+To profile MobileNetV2 with an ETRecord for graph-op correlation:
+
+    ./gradlew :example:exportModelsWithEtRecord
+    ./gradlew :example:runProfilingExample --args="example/build/models mobilenet_v2 1,3,224,224 10"
+
+See [docs/profiling.md](../docs/profiling.md).
+
 ## Run the benchmark
 
     ./gradlew :example:jmh --no-configuration-cache --rerun-tasks

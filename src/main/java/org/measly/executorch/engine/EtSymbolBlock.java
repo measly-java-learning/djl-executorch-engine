@@ -11,6 +11,7 @@ import ai.djl.training.ParameterStore;
 import ai.djl.util.PairList;
 import org.measly.executorch.jni.EtMethodMeta;
 import org.measly.executorch.jni.EtNative;
+import org.measly.executorch.jni.EtOpTiming;
 import org.measly.executorch.jni.EtTensor;
 
 /**
@@ -199,6 +200,14 @@ public class EtSymbolBlock extends AbstractSymbolBlock implements AutoCloseable 
         }
     }
 
+    /** Captured in-memory debug buffer bytes, or empty once closed. */
+    byte[] etDumpDebugBuffer() {
+        synchronized (statsLock) {
+            final long h = handle;
+            return h == 0 ? new byte[0] : EtNative.etDumpDebugBuffer(h);
+        }
+    }
+
     /** Attaches the counters this block updates on each forward. Called once, at load. */
     void attachCounters(EtModelCounters counters) {
         this.counters = counters;
@@ -223,11 +232,47 @@ public class EtSymbolBlock extends AbstractSymbolBlock implements AutoCloseable 
         synchronized (statsLock) {
             final long h = handle;
             long staging = -1L;
+            long profileEventBlocks = c.profiling() ? -1L : 0L;
+            long profileDebugBytes = -1L;
+            java.util.List<EtOpTimingStats> opTimings = java.util.Collections.emptyList();
             if (h != 0) {
                 try {
                     staging = EtNative.stagingBytes(h);
                 } catch (RuntimeException e) {
                     staging = -1L; // a monitoring read must never propagate
+                }
+                if (c.profiling()) {
+                    try {
+                        profileEventBlocks = EtNative.profileEventBlocks(h);
+                    } catch (RuntimeException e) {
+                        profileEventBlocks = -1L;
+                    }
+                    try {
+                        profileDebugBytes = EtNative.profileDebugBufferUsedBytes(h);
+                    } catch (RuntimeException e) {
+                        profileDebugBytes = -1L;
+                    }
+                    try {
+                        EtOpTiming[] raw = EtNative.profileOpTimings(h);
+                        if (raw != null && raw.length > 0) {
+                            java.util.List<EtOpTimingStats> list =
+                                    new java.util.ArrayList<>(raw.length);
+                            for (EtOpTiming t : raw) {
+                                if (t != null) {
+                                    list.add(
+                                            new EtOpTimingStats(
+                                                    t.name,
+                                                    t.delegate,
+                                                    t.callCount,
+                                                    t.totalNanos,
+                                                    t.maxNanos));
+                                }
+                            }
+                            opTimings = list;
+                        }
+                    } catch (RuntimeException e) {
+                        opTimings = java.util.Collections.emptyList();
+                    }
                 }
             }
             return new EtModelStats(
@@ -239,7 +284,10 @@ public class EtSymbolBlock extends AbstractSymbolBlock implements AutoCloseable 
                     c.loadNanos(),
                     c.forwardCount(),
                     c.forwardTotalNanos(),
-                    c.forwardMaxNanos());
+                    c.forwardMaxNanos(),
+                    profileEventBlocks,
+                    profileDebugBytes,
+                    opTimings);
         }
     }
 

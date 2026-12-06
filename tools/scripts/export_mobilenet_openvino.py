@@ -1,9 +1,9 @@
 # /// script
 # requires-python = ">=3.10,<3.13"
 # dependencies = [
-#   "torch==2.13.0",
-#   "torchvision==0.28.0",
-#   "executorch==1.4.1",
+#   "torch==2.15.0",
+#   "torchvision==0.29.2",
+#   "executorch==1.6.0",
 #   "openvino==2025.4.1",
 #   "nncf==3.1.0",
 # ]

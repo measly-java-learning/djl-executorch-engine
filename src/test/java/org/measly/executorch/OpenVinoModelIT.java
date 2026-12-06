@@ -1,6 +1,8 @@
 package org.measly.executorch;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import ai.djl.Model;
 import ai.djl.ndarray.NDArray;
@@ -12,9 +14,12 @@ import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Map;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.measly.executorch.engine.EtEngine;
+import org.measly.executorch.engine.EtModel;
+import org.measly.executorch.profiling.EtDumpReport;
 
 @Tag("openvino")
 class OpenVinoModelIT {
@@ -64,6 +69,25 @@ class OpenVinoModelIT {
                     assertEquals(golden[i], actual[i], 1e-2, "element " + i);
                 }
             }
+        }
+    }
+
+    @Test
+    void delegatedModelProfilesAndParsesEtDump() throws Exception {
+        TestSupport.assumeOpenVinoBundleAvailable();
+        assumeTrue(EtEngine.devtoolsAvailable(), "devtools not provisioned here");
+
+        float[] in = readFloats(DIR.resolve("in.bin"));
+        try (Model model = Model.newInstance("openvino_tiny", "ExecuTorch")) {
+            model.load(DIR, "openvino_tiny", Map.of(EtEngine.PROFILING_OPTION, "true"));
+            try (NDManager manager = NDManager.newBaseManager("ExecuTorch");
+                    NDList inputs = new NDList(manager.create(in, new Shape(1, in.length)));
+                    NDList outputs = model.getBlock().forward(null, inputs, false)) {
+                outputs.singletonOrThrow().toFloatArray();
+            }
+            EtDumpReport report = ((EtModel) model).profileReport();
+            assertFalse(report.isEmpty(), "expected parsed ETDump for OpenVINO-delegated model");
+            assertFalse(report.summarizeByOperator().isEmpty(), "expected operator/delegate timings");
         }
     }
 }

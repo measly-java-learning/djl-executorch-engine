@@ -1,8 +1,10 @@
 package org.measly.executorch.engine;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import ai.djl.Model;
 import ai.djl.ndarray.NDArray;
@@ -12,8 +14,10 @@ import ai.djl.ndarray.types.Shape;
 import java.lang.ref.WeakReference;
 import java.nio.file.Paths;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.measly.executorch.TestSupport;
+import org.measly.executorch.profiling.EtDumpReport;
 import org.junit.jupiter.api.Test;
 
 class EtEngineStatsTest {
@@ -53,6 +57,61 @@ class EtEngineStatsTest {
             // high-water mark including allocator alignment padding, so it is stable neither
             // across runs nor across platforms.
             assertTrue(bytes > 0, "a delegated conv must have grown the arena, got " + bytes);
+        }
+    }
+
+    @Test
+    void reportsLiveNonDestructiveProfilingMetricsWithoutDrainingEtDump() throws Exception {
+        TestSupport.assumeNativeAvailable();
+        assumeTrue(EtEngine.devtoolsAvailable(), "devtools not provisioned here");
+
+        try (Model model = Model.newInstance("conv-profiled-stats", "ExecuTorch")) {
+            model.load(
+                    Paths.get("native/spike"),
+                    "conv",
+                    Map.of(
+                            EtEngine.PROFILING_OPTION,
+                            "true",
+                            EtEngine.PROFILING_DEBUG_LEVEL_OPTION,
+                            "program_outputs",
+                            EtEngine.PROFILING_DEBUG_BUFFER_BYTES_OPTION,
+                            "65536"));
+            try (NDManager manager = NDManager.newBaseManager("ExecuTorch")) {
+                for (int i = 0; i < 2; i++) {
+                    try (NDList inputs = new NDList(manager.ones(new Shape(1, 3, 16, 16)));
+                            NDList outputs = model.getBlock().forward(null, inputs, false)) {
+                        assertNotNull(outputs);
+                    }
+                }
+            }
+
+            EtStatsSnapshot snap = EtEngineStats.snapshot();
+            EtModelStats ms =
+                    snap.getModels().stream()
+                            .filter(m -> "conv-profiled-stats".equals(m.getName()))
+                            .findFirst()
+                            .orElseThrow();
+            assertTrue(ms.isProfiling());
+            assertTrue(
+                    ms.getProfileEventBlocks() >= 2,
+                    "expected >= 2 buffered event blocks, got " + ms.getProfileEventBlocks());
+            assertTrue(
+                    ms.getProfileDebugBufferUsedBytes() > 0,
+                    "expected > 0 debug buffer bytes used, got "
+                            + ms.getProfileDebugBufferUsedBytes());
+            assertFalse(
+                    ms.getOperatorTimings().isEmpty(),
+                    "expected non-empty live operator timing summaries");
+            for (EtOpTimingStats op : ms.getOperatorTimings()) {
+                assertFalse(op.getName().isEmpty());
+                assertTrue(op.getCallCount() >= 1);
+                assertTrue(op.getTotalNanos() >= op.getMaxNanos());
+            }
+
+            // Polling EtEngineStats.snapshot() MUST NOT have drained the caller's ETDump!
+            EtDumpReport report = ((EtModel) model).profileReport();
+            assertFalse(report.isEmpty());
+            assertTrue(report.getEventBlocks().size() >= 2);
         }
     }
 

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -12,6 +13,9 @@
 #include "et_log_level.h"
 #include "et_probes.h"
 #include "et_runtime.h"
+#ifdef ET_HAVE_DEVTOOLS
+#include "et_data_sink.h"
+#endif
 #include "array_size_limits.h"
 #include "staging.h"
 
@@ -626,7 +630,197 @@ TEST_CASE("etdump: a forward after a pull starts a fresh dump, not a cumulative 
   // a finalize, so the second dump must be the smaller of the two.
   REQUIRE(one.size() < four.size());
 }
+
+TEST_CASE("etdump: bounded static ETDump buffer works across pull and reset without freeing static memory") {
+  measly::et::ProfilingConfig cfg;
+  cfg.enabled = true;
+  cfg.etdumpBufferBytes = 262144;
+  EtRuntime rt(ADD_PTE_PATH, -1, cfg);
+  float a = 2.0f, b = 3.0f;
+  std::vector<InputDesc> in{{&a, {1}, 6}, {&b, {1}, 6}};
+  for (int i = 0; i < 3; ++i) rt.forward(in);
+  auto first = rt.etDump();
+  REQUIRE(first.size() > 8);
+  std::string head(reinterpret_cast<const char*>(first.data()),
+                   std::min<size_t>(first.size(), 16));
+  REQUIRE(head.find("ED00") != std::string::npos);
+  // Second pull without intervening forward must return the cached copy.
+  REQUIRE(rt.etDump() == first);
+  // Forward after pull resets the static allocator cleanly and produces a smaller single-block dump.
+  rt.forward(in);
+  auto afterReset = rt.etDump();
+  REQUIRE(afterReset.size() > 8);
+  REQUIRE(afterReset.size() < first.size());
+}
+
+TEST_CASE("etdump: MemoryBuffer data sink captures program output debug bytes") {
+  measly::et::ProfilingConfig cfg;
+  cfg.enabled = true;
+  cfg.debugLogLevel = measly::et::DebugLogLevel::ProgramOutputs;
+  cfg.dataSink = measly::et::DataSinkMode::MemoryBuffer;
+  cfg.debugBufferBytes = 65536;
+  EtRuntime rt(ADD_PTE_PATH, -1, cfg);
+  float a = 2.0f, b = 3.0f;
+  std::vector<InputDesc> in{{&a, {1}, 6}, {&b, {1}, 6}};
+  rt.forward(in);
+  auto dump = rt.etDump();
+  REQUIRE(dump.size() > 8);
+  REQUIRE(rt.profileDebugBufferUsedBytes() > 0);
+  auto dbg = rt.debugBuffer();
+  REQUIRE(dbg.size() == static_cast<size_t>(rt.profileDebugBufferUsedBytes()));
+}
+
+TEST_CASE("etdump: BoundedFileDataSink streams debug bytes to disk and enforces max cap") {
+  const auto tmpPath =
+      std::filesystem::temp_directory_path() / "et_runtime_test_debug_sink.bin";
+  std::filesystem::remove(tmpPath);
+  {
+    measly::et::ProfilingConfig cfg;
+    cfg.enabled = true;
+    cfg.debugLogLevel = measly::et::DebugLogLevel::IntermediateOutputs;
+    cfg.dataSink = measly::et::DataSinkMode::File;
+    cfg.debugFilePath = tmpPath.string();
+    cfg.debugBufferBytes = 1024 * 1024;
+    EtRuntime rt(ADD_PTE_PATH, -1, cfg);
+    float a = 2.0f, b = 3.0f;
+    std::vector<InputDesc> in{{&a, {1}, 6}, {&b, {1}, 6}};
+    rt.forward(in);
+    auto dump = rt.etDump();
+    REQUIRE(dump.size() > 8);
+    REQUIRE(rt.profileDebugBufferUsedBytes() > 0);
+    // File sink does not mirror bytes into in-memory debugBuffer().
+    REQUIRE(rt.debugBuffer().empty());
+    REQUIRE(std::filesystem::exists(tmpPath));
+    REQUIRE(std::filesystem::file_size(tmpPath) ==
+            static_cast<uintmax_t>(rt.profileDebugBufferUsedBytes()));
+  }
+  std::filesystem::remove(tmpPath);
+
+  // Direct unit check on BoundedFileDataSink max-bytes cap and 64-byte alignment.
+  const auto capPath =
+      std::filesystem::temp_directory_path() / "et_runtime_test_debug_cap.bin";
+  std::filesystem::remove(capPath);
+  {
+    auto sink = measly::et::BoundedFileDataSink::open(capPath.string(), /*maxBytes=*/96);
+    const char payload[10] = "123456789";
+    auto r1 = sink->write(payload, 10);
+    REQUIRE(r1.ok());
+    REQUIRE(*r1 == 0);
+    REQUIRE(sink->get_used_bytes() == 10);
+    // Second write aligns to offset 64, ending at 74 <= 96.
+    auto r2 = sink->write(payload, 10);
+    REQUIRE(r2.ok());
+    REQUIRE(*r2 == 64);
+    REQUIRE(sink->get_used_bytes() == 74);
+    // Third write would align to 128 > 96 and must fail cleanly without growing used_bytes.
+    auto r3 = sink->write(payload, 10);
+    REQUIRE_FALSE(r3.ok());
+    REQUIRE(sink->get_used_bytes() == 74);
+  }
+  std::filesystem::remove(capPath);
+}
+
+TEST_CASE("etdump: DelegateOutputFilter matches allowlisted names and IDs") {
+  measly::et::DelegateOutputFilter filter({"conv_0", "relu_1"}, {7, 42});
+  REQUIRE(filter.filter("conv_0", -1).get() == true);
+  REQUIRE(filter.filter("other", -1).get() == false);
+  REQUIRE(filter.filter(nullptr, 42).get() == true);
+  REQUIRE(filter.filter(nullptr, 99).get() == false);
+}
+
+TEST_CASE("etdump: MethodOnly profiling level runs cleanly and emits fewer events than AllEvents") {
+  measly::et::ProfilingConfig allCfg;
+  allCfg.enabled = true;
+  allCfg.profilingLevel = measly::et::ProfilingLevel::AllEvents;
+  EtRuntime rtAll(ADD_PTE_PATH, -1, allCfg);
+
+  measly::et::ProfilingConfig methodCfg;
+  methodCfg.enabled = true;
+  methodCfg.profilingLevel = measly::et::ProfilingLevel::MethodOnly;
+  EtRuntime rtMethod(ADD_PTE_PATH, -1, methodCfg);
+
+  float a = 2.0f, b = 3.0f;
+  std::vector<InputDesc> in{{&a, {1}, 6}, {&b, {1}, 6}};
+  rtAll.forward(in);
+  rtMethod.forward(in);
+
+  auto dumpAll = rtAll.etDump();
+  auto dumpMethod = rtMethod.etDump();
+  REQUIRE(dumpAll.size() > 8);
+  REQUIRE(dumpMethod.size() > 8);
+  REQUIRE(dumpMethod.size() <= dumpAll.size());
+}
+
+TEST_CASE("etdump: live non-destructive telemetry does not drain ETDump and captures op timings") {
+  EtRuntime rt(CONV_PTE_PATH, -1, /*traceEvents=*/true);
+  auto meta = rt.methodMeta();
+  REQUIRE(meta.numInputs == 1);
+  size_t elems = 1;
+  for (int64_t d : meta.inputShapes[0]) elems *= static_cast<size_t>(d);
+  std::vector<float> buf(elems, 0.5f);
+  std::vector<InputDesc> in{{buf.data(), meta.inputShapes[0], meta.inputScalarTypes[0]}};
+
+  const size_t blocksBefore = rt.profileEventBlocks();
+  rt.forward(in);
+  rt.forward(in);
+  const size_t blocksAfter = rt.profileEventBlocks();
+  REQUIRE(blocksAfter > blocksBefore);
+
+  auto timings = rt.profileOpTimings();
+  REQUIRE_FALSE(timings.empty());
+  for (const auto& t : timings) {
+    REQUIRE_FALSE(t.name.empty());
+    REQUIRE(t.callCount >= 1);
+    REQUIRE(t.totalNanos >= t.maxNanos);
+  }
+
+  // Polling telemetry must NOT have drained the ETDump buffer.
+  auto dump = rt.etDump();
+  REQUIRE(dump.size() > 8);
+}
+
+TEST_CASE("etdump: invalid ProfilingConfig combinations fail fast with invalid_argument") {
+  {
+    measly::et::ProfilingConfig cfg;
+    cfg.enabled = false;
+    cfg.etdumpBufferBytes = 4096;
+    REQUIRE_THROWS_AS(EtRuntime(ADD_PTE_PATH, -1, cfg), std::invalid_argument);
+  }
+  {
+    measly::et::ProfilingConfig cfg;
+    cfg.enabled = true;
+    cfg.etdumpBufferBytes = 65536;
+    REQUIRE_THROWS_AS(EtRuntime(ADD_PTE_PATH, -1, cfg), std::invalid_argument);
+  }
+  {
+    measly::et::ProfilingConfig cfg;
+    cfg.enabled = true;
+    cfg.debugLogLevel = measly::et::DebugLogLevel::ProgramOutputs;
+    cfg.dataSink = measly::et::DataSinkMode::None;
+    REQUIRE_THROWS_AS(EtRuntime(ADD_PTE_PATH, -1, cfg), std::invalid_argument);
+  }
+  {
+    measly::et::ProfilingConfig cfg;
+    cfg.enabled = true;
+    cfg.dataSink = measly::et::DataSinkMode::MemoryBuffer;
+    cfg.debugBufferBytes = 0;
+    REQUIRE_THROWS_AS(EtRuntime(ADD_PTE_PATH, -1, cfg), std::invalid_argument);
+  }
+  {
+    measly::et::ProfilingConfig cfg;
+    cfg.enabled = true;
+    cfg.dataSink = measly::et::DataSinkMode::File;
+    cfg.debugFilePath = "";
+    REQUIRE_THROWS_AS(EtRuntime(ADD_PTE_PATH, -1, cfg), std::invalid_argument);
+  }
+}
 #endif  // ET_HAVE_DEVTOOLS
+
+TEST_CASE("pal: ticksToNsRatio returns positive numerator and denominator") {
+  auto ratio = measly::et::ticksToNsRatio();
+  REQUIRE(ratio.numerator > 0);
+  REQUIRE(ratio.denominator > 0);
+}
 
 // Compiled out of devtools builds entirely, like the block above: on a devtools build the load
 // succeeds, so this case could only register with zero assertions -- a passing report that proves

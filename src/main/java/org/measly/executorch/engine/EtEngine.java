@@ -68,6 +68,58 @@ public final class EtEngine extends Engine {
     public static final String PROFILING_OPTION = EtProfiling.OPTION_KEY;
 
     /**
+     * DJL per-model option selecting event tracer profiling granularity ({@code all} or {@code
+     * method_only}). Requires {@link #PROFILING_OPTION} {@code =true}.
+     */
+    public static final String PROFILING_LEVEL_OPTION =
+            org.measly.executorch.profiling.EtProfilingConfig.PROFILING_LEVEL_OPTION;
+
+    /**
+     * DJL per-model option selecting debug output capture level ({@code none}, {@code
+     * program_outputs}, or {@code intermediate_outputs}). Requires {@link #PROFILING_OPTION} {@code
+     * =true} and a debug data sink ({@link #PROFILING_DEBUG_BUFFER_BYTES_OPTION} or {@link
+     * #PROFILING_DEBUG_FILE_OPTION}).
+     */
+    public static final String PROFILING_DEBUG_LEVEL_OPTION =
+            org.measly.executorch.profiling.EtProfilingConfig.PROFILING_DEBUG_LEVEL_OPTION;
+
+    /**
+     * DJL per-model option specifying a bounded static ETDump buffer size in bytes ({@code 0} for
+     * dynamic growth, or at least {@value
+     * org.measly.executorch.profiling.EtProfilingConfig#MIN_STATIC_BUFFER_BYTES}).
+     */
+    public static final String PROFILING_BUFFER_BYTES_OPTION =
+            org.measly.executorch.profiling.EtProfilingConfig.PROFILING_BUFFER_BYTES_OPTION;
+
+    /**
+     * DJL per-model option configuring a bounded in-memory debug data sink of the given byte
+     * capacity, retrievable via {@link EtModel#etDumpDebugBuffer()}.
+     */
+    public static final String PROFILING_DEBUG_BUFFER_BYTES_OPTION =
+            org.measly.executorch.profiling.EtProfilingConfig.PROFILING_DEBUG_BUFFER_BYTES_OPTION;
+
+    /**
+     * DJL per-model option configuring a streaming file debug data sink at the given path.
+     * Mutually exclusive with {@link #PROFILING_DEBUG_BUFFER_BYTES_OPTION}.
+     */
+    public static final String PROFILING_DEBUG_FILE_OPTION =
+            org.measly.executorch.profiling.EtProfilingConfig.PROFILING_DEBUG_FILE_OPTION;
+
+    /**
+     * DJL per-model option specifying an optional maximum byte cap for {@link
+     * #PROFILING_DEBUG_FILE_OPTION} ({@code 0} = uncapped).
+     */
+    public static final String PROFILING_DEBUG_FILE_MAX_BYTES_OPTION =
+            org.measly.executorch.profiling.EtProfilingConfig.PROFILING_DEBUG_FILE_MAX_BYTES_OPTION;
+
+    /**
+     * DJL per-model option specifying a comma-separated allowlist of delegate debug names and/or
+     * integer delegate debug IDs for delegation intermediate output logging.
+     */
+    public static final String PROFILING_DELEGATE_FILTER_OPTION =
+            org.measly.executorch.profiling.EtProfilingConfig.PROFILING_DELEGATE_FILTER_OPTION;
+
+    /**
      * JVM flag controlling whether the engine registers its JMX MBean, e.g.
      * {@code -Dai.djl.executorch.jmx_enabled=false}. Registration happens once, at the first model
      * load, under the object name {@value EtEngineStats#OBJECT_NAME}. Any value other than
