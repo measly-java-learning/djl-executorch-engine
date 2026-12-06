@@ -70,6 +70,21 @@ public final class TestSupport {
         return new File("native/spike/add_unplanned.pte").getAbsolutePath();
     }
 
+    /** Absolute path to the INT8 QDQ quantized_decomposed add fixture. */
+    public static String quantizedAddPtePath() {
+        return new File("native/spike/quantized_add.pte").getAbsolutePath();
+    }
+
+    /** Skips the test (assumption) if the native lib or quantized_add fixture is unavailable. */
+    public static void assumeQuantizedModelAvailable() {
+        loadNativeLibrary();
+        if (!isModelArtifactAvailable("native/spike/quantized_add.pte")) {
+            Assumptions.abort(
+                    "Test model native/spike/quantized_add.pte not found"
+                            + " (build it via native/spike/export_quantized_add.py).");
+        }
+    }
+
     /**
      * Skips the test (assumption) if the native lib or the unplanned add fixture is unavailable.
      */

@@ -280,6 +280,28 @@ if(ET_HAVE_DEVTOOLS)
   target_compile_definitions(et_runtime PUBLIC ET_HAVE_DEVTOOLS=1)
 endif()
 
+# quantized_ops_lib registers quantized_decomposed::* kernels (quantize/dequantize per tensor,
+# per channel, per token, 2/4/8-bit embeddings, mixed_linear/mixed_mm) needed by INT8/INT4
+# quantized .pte models whenever boundary quant/dequant or embedding ops remain outside the
+# XNNPACK delegate partition. Guarded on TARGET so runtimes built without KERNELS_QUANTIZED still
+# link cleanly.
+#
+# Upstream ExecuTorch 1.6.0 exports duplicated whole-archive entries in quantized_ops_lib's
+# INTERFACE_LINK_OPTIONS; deduplicate before linking so GNU ld / MSVC do not force-load the
+# static-initializer TU twice.
+if(TARGET quantized_ops_lib)
+  get_target_property(_et_qops_link_opts quantized_ops_lib INTERFACE_LINK_OPTIONS)
+  if(_et_qops_link_opts)
+    list(REMOVE_DUPLICATES _et_qops_link_opts)
+    set_target_properties(quantized_ops_lib PROPERTIES
+      INTERFACE_LINK_OPTIONS "${_et_qops_link_opts}")
+  endif()
+  target_link_libraries(et_runtime PUBLIC quantized_ops_lib)
+  message(STATUS "quantized ops: quantized_ops_lib linked")
+else()
+  message(STATUS "quantized ops: not present in this runtime (platform=${ET_PLATFORM})")
+endif()
+
 # --- JNI shell shared library (loaded BY the JVM: JNI headers only, never libjvm/libjawt) ---
 # Built only for the shipping library, NOT for QA builds: the Catch2 units + leak harness are
 # JVM-free and link only et_runtime, so a -DET_BUILD_QA=ON configure needs neither the shim nor a
@@ -384,6 +406,16 @@ if(NOT ET_BUILD_QA AND NOT ET_BUILD_BENCH)
         VERBATIM
         COMMENT "Asserting optimized ops kernels survived the link")
     endif()
+
+    if(TARGET quantized_ops_lib)
+      add_custom_command(TARGET executorch_djl POST_BUILD
+        COMMAND ${CMAKE_COMMAND}
+          -DSO=$<TARGET_FILE:executorch_djl>
+          -DNM=${CMAKE_NM}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/assert_quantized_ops_registered.cmake
+        VERBATIM
+        COMMENT "Asserting quantized ops kernels survived the link")
+    endif()
   endif()
 endif()
 
@@ -427,9 +459,14 @@ if(ET_BUILD_QA)
     target_compile_definitions(et_runtime_test PRIVATE ET_OPENVINO_LINKED=1)
   endif()
 
+  if(TARGET quantized_ops_lib)
+    target_compile_definitions(et_runtime_test PRIVATE ET_HAVE_QUANTIZED_OPS=1)
+  endif()
+
   target_compile_definitions(et_runtime_test PRIVATE
     ADD_PTE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/spike/add.pte"
     ADD_UNPLANNED_PTE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/spike/add_unplanned.pte"
+    QUANTIZED_ADD_PTE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/spike/quantized_add.pte"
     PRIM_INPUT_PTE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/spike/prim_input.pte"
     CONV_PTE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/spike/conv.pte"
     LIN129_PTE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/spike/lin129.pte"
