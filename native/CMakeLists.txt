@@ -251,7 +251,10 @@ add_library(et_runtime STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/core/et_data_sink.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/core/et_profiling_tracer.cpp)
 target_include_directories(et_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/core)
-set_target_properties(et_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(et_runtime PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON)
 # Bare target names; backend/ops self-whole-archive — link plainly. PUBLIC so consumers inherit.
 target_link_libraries(et_runtime PUBLIC
   extension_module_static
@@ -318,6 +321,26 @@ if(NOT ET_BUILD_QA AND NOT ET_BUILD_BENCH)
   add_library(executorch_djl SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/jni/executorch_djl_jni.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/jni/et_logging.cpp)
+  # Keep all internal symbols hidden and restrict the shared library's dynamic export table to
+  # JNI_OnLoad and Java_org_measly_executorch_* only. Prebuilt static ExecuTorch/XNNPACK/Eigen/
+  # cpuinfo/absl archives are compiled with default visibility and would otherwise leak thousands
+  # of symbols into dynsym, bloating the binary and risking symbol interposition against LibTorch
+  # in the same JVM. Windows DLLs export only explicit __declspec(dllexport) (JNIEXPORT) symbols.
+  set_target_properties(executorch_djl PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+  if(APPLE)
+    set(_et_export_list "${CMAKE_CURRENT_SOURCE_DIR}/cmake/executorch_djl_macos.exp")
+    target_link_options(executorch_djl PRIVATE
+      "LINKER:-exported_symbols_list,${_et_export_list}")
+    set_property(TARGET executorch_djl APPEND PROPERTY LINK_DEPENDS "${_et_export_list}")
+  elseif(UNIX)
+    set(_et_version_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/executorch_djl.map")
+    target_link_options(executorch_djl PRIVATE
+      "LINKER:--version-script=${_et_version_script}"
+      "LINKER:--exclude-libs,ALL")
+    set_property(TARGET executorch_djl APPEND PROPERTY LINK_DEPENDS "${_et_version_script}")
+  endif()
   # jni_md.h sits in a platform-named subdir: include/linux, include/win32 or include/darwin.
   if(WIN32)
     set(_JNI_MD_DIR "win32")
@@ -416,6 +439,14 @@ if(NOT ET_BUILD_QA AND NOT ET_BUILD_BENCH)
         VERBATIM
         COMMENT "Asserting quantized ops kernels survived the link")
     endif()
+
+    add_custom_command(TARGET executorch_djl POST_BUILD
+      COMMAND ${CMAKE_COMMAND}
+        -DSO=$<TARGET_FILE:executorch_djl>
+        -DNM=${CMAKE_NM}
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/assert_exports_clean.cmake
+      VERBATIM
+      COMMENT "Asserting only JNI entry points are dynamically exported")
   endif()
 endif()
 
