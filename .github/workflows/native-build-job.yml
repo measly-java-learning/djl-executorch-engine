@@ -26,12 +26,16 @@ jobs:
 
       # Provenance gate: prove the pinned runtime tarball was built by Repo A's CI before we link
       # against it. URL_HASH in native/CMakeLists.txt covers integrity; this covers provenance.
+      # Variant is resolved via native/variant_select.sh so CI always attests the exact tarball
+      # native/build.sh links (never drifting back to logging while shipping devtools).
       - name: Verify ExecuTorch runtime provenance
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          url="$(grep -oE 'https://[^"]*logging-${{ matrix.platform }}\.tar\.gz' native/cmake/EtRuntimePin.cmake | head -1)"
-          test -n "${url}" || { echo "no logging URL in EtRuntimePin.cmake"; exit 1; }
+          ET_PLATFORM_IDENTITY="${{ matrix.platform }}" . native/variant_select.sh
+          url="$(grep -oE "https://[^\"]*${ET_RUNTIME_VARIANT}-${{ matrix.platform }}\.tar\.gz" native/cmake/EtRuntimePin.cmake | head -1)"
+          test -n "${url}" || { echo "no ${ET_RUNTIME_VARIANT} URL for ${{ matrix.platform }} in EtRuntimePin.cmake"; exit 1; }
+          echo "Verifying provenance for ${ET_RUNTIME_VARIANT} (${{ matrix.platform }}): ${url}"
           curl -fL -o runtime.tgz "${url}"
           gh attestation verify runtime.tgz --repo measly-java-learning/executorch-runtime-dist
           rm -f runtime.tgz
@@ -92,6 +96,7 @@ jobs:
         run: |
           ./native/tests/variant_select.sh
           ./native/tests/build_config.sh
+          ./native/tests/provenance_variant_coupling.sh
 
       - name: OpenVINO shell tests (linkage, staging, version coupling, loader flags)
         if: matrix.platform == 'linux-x86_64'
@@ -112,6 +117,38 @@ jobs:
       - name: OpenVINO unsupported-platform error
         if: matrix.platform == 'linux-aarch64'
         run: ./gradlew openvinoUnsupportedTest
+
+      # linux-aarch64 ships a devtools runtime, and build-java-package runs on ubuntu-latest (x86_64),
+      # so without this step ProfilingIT never exercises the aarch64 JNI + JVM profiling path in CI.
+      - name: Profiling tests (aarch64)
+        if: matrix.platform == 'linux-aarch64'
+        run: ./gradlew :test --tests 'org.measly.executorch.ProfilingIT'
+
+      # Negative-arm devtools gate: now that all four shipped platforms default to devtools, the
+      # devtools-absent arms (Catch2 #ifndef ET_HAVE_DEVTOOLS and ProfilingIT's load-rejection arm)
+      # would otherwise never execute anywhere in CI. Build an unstaged logging shim + QA binary and
+      # verify both fail cleanly when profiling is requested.
+      - name: Negative-arm devtools QA and JVM test (logging variant)
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          docker run --rm \
+            -v ${{ github.workspace }}:/workspace \
+            -w /workspace \
+            -e ET_RUNTIME_VARIANT=logging \
+            -e STAGE_SO=0 \
+            -e NATIVE_BUILD_DIR=native/build-logging \
+            ${{ env.ET_BUILD_IMAGE }} \
+            /bin/bash /workspace/native/build.sh
+          docker run --rm \
+            -v ${{ github.workspace }}:/workspace \
+            -w /workspace \
+            -e ET_RUNTIME_VARIANT=logging \
+            -e QA_BUILD_DIR=native/asan-logging \
+            -e ITERS=20 \
+            ${{ env.ET_BUILD_IMAGE }} \
+            /bin/bash /workspace/native/build_qa.sh
+          EXECUTORCH_LIBRARY_PATH="${{ github.workspace }}/native/build-logging/libexecutorch_djl.so" \
+            ./gradlew :test --tests 'org.measly.executorch.ProfilingIT'
  
       # Gate B build phase. Runs only here: the JVM phase needs a JDK 17 the image does not have, so
       # it lives in a separate job that downloads this artifact.
@@ -174,9 +211,12 @@ jobs:
         run: |
           # -static: the /MT row, which is what native/CMakeLists.txt resolves via ET_RUNTIME_ROW. The
           # /MD row is still in the pin file, so a pattern without the suffix would match it and attest
-          # a tarball this build never links.
-          url="$(grep -oE 'https://[^"]*logging-windows-x86_64-static\.tar\.gz' native/cmake/EtRuntimePin.cmake | head -1)"
-          test -n "${url}" || { echo "no logging URL in EtRuntimePin.cmake"; exit 1; }
+          # a tarball this build never links. Variant comes from variant_select.sh so CI always attests
+          # the exact variant build.sh links.
+          ET_PLATFORM_IDENTITY="windows-x86_64" . native/variant_select.sh
+          url="$(grep -oE "https://[^\"]*${ET_RUNTIME_VARIANT}-windows-x86_64-static\.tar\.gz" native/cmake/EtRuntimePin.cmake | head -1)"
+          test -n "${url}" || { echo "no ${ET_RUNTIME_VARIANT} windows-x86_64-static URL in EtRuntimePin.cmake"; exit 1; }
+          echo "Verifying provenance for ${ET_RUNTIME_VARIANT} (windows-x86_64-static): ${url}"
           curl -fL -o runtime.tgz "${url}"
           gh attestation verify runtime.tgz --repo measly-java-learning/executorch-runtime-dist
           rm -f runtime.tgz
@@ -326,8 +366,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          url="$(grep -oE 'https://[^"]*devtools-macos-arm64\.tar\.gz' native/cmake/EtRuntimePin.cmake | head -1)"
-          test -n "${url}" || { echo "no devtools macos-arm64 URL in EtRuntimePin.cmake"; exit 1; }
+          ET_PLATFORM_IDENTITY="macos-arm64" . native/variant_select.sh
+          url="$(grep -oE "https://[^\"]*${ET_RUNTIME_VARIANT}-macos-arm64\.tar\.gz" native/cmake/EtRuntimePin.cmake | head -1)"
+          test -n "${url}" || { echo "no ${ET_RUNTIME_VARIANT} macos-arm64 URL in EtRuntimePin.cmake"; exit 1; }
+          echo "Verifying provenance for ${ET_RUNTIME_VARIANT} (macos-arm64): ${url}"
           curl -fL -o runtime.tgz "${url}"
           gh attestation verify runtime.tgz --repo measly-java-learning/executorch-runtime-dist
           rm -f runtime.tgz
@@ -381,6 +423,7 @@ jobs:
         run: |
           ./native/tests/variant_select.sh
           ./native/tests/build_config.sh
+          ./native/tests/provenance_variant_coupling.sh
           ./native/tests/cmake_resolution.sh
           ./native/tests/openvino_pin_selector.sh
           ./native/tests/notices_staged.sh

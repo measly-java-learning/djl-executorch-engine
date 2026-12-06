@@ -132,7 +132,7 @@ build-flag delta at all and prints `warm_mean_ms=0.001` for every variant.
 second build-matrix row, a second staging path, and a `LibUtils` selection rule. Profiling ships as
 a per-model runtime opt-in on the shipped artifact, gated on the `devtoolsAvailable()` capability
 query rather than on a platform name. (This measurement provisioned `linux-x86_64` only;
-`linux-aarch64` and `windows-x86_64` followed once each was verified on real hardware, so all three
+`linux-aarch64`, `windows-x86_64`, and `macos-arm64` followed once each was verified on real hardware, so all four
 now ship a devtools runtime — see [profiling.md](profiling.md) for the per-platform evidence. The
 one-artifact decision held for each of them, and the capability query is what made extending it a
 list edit rather than a redesign.)

@@ -76,7 +76,7 @@ if [ "${MODE}" = "build" ] || [ "${MODE}" = "all" ]; then
   # No ET_BUILD_QA: that is what makes CMakeLists build the shim rather than skip it. JAVA_HOME is
   # needed here for jni.h only -- we never link libjvm. ET_RUNTIME_VARIANT is resolved above
   # through variant_select.sh so the gate instruments the configuration that ships (devtools on
-  # linux-x86_64), not the CMake cache default.
+  # all four shipped platforms), not the CMake cache default.
   cmake -S native -B "${BUILD_DIR}" -G "Unix Makefiles" \
     -DET_RUNTIME_VARIANT="${ET_RUNTIME_VARIANT}" \
     -DET_UBSAN=ON -DCMAKE_BUILD_TYPE=Debug
