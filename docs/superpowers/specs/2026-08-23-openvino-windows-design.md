@@ -2,7 +2,7 @@
 
 **Date:** 2026-08-23
 **Follows:** the `v1.4.1-2` pin bump (`docs/superpowers/specs/2026-08-22-et-1.4.1-pin-bump-design.md`)
-**Issue:** [#53](https://github.com/corey-cole/djl-executorch-engine/issues/53)
+**Issue:** [#53](https://github.com/measly-java-learning/djl-executorch-engine/issues/53)
 
 Sub-project **B** of the v1.4.1-2 migration. A adopted the runtime and deliberately declined the
 Windows OpenVINO bundle the pin publishes, because nothing above `build.sh` could load it. This
