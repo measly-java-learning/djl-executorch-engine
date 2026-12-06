@@ -898,3 +898,88 @@ TEST_CASE("issue78: an XNNPACK-delegated unplanned-output .pte is refused before
       [] { EtRuntime rt(TABULAR_LIKE_PLANNED_IN_UNPLANNED_OUT_PTE_PATH); }(),
       Catch::Matchers::ContainsSubstring("alloc_graph_output=False"));
 }
+
+TEST_CASE("forwardBorrowed: scoped callback returns exact outputs and obeys staging probes") {
+  for (const char* path : {ADD_PTE_PATH, ADD_UNPLANNED_PTE_PATH}) {
+    EtRuntime rt(path);
+    const bool expectStaged = (std::string(path) == ADD_UNPLANNED_PTE_PATH);
+    const int64_t shape1[1] = {1};
+    float a = 4.5f, b = 2.25f;
+    InputView inputs[2] = {
+        {&a, std::span<const int64_t>(shape1, 1), 6},
+        {&b, std::span<const int64_t>(shape1, 1), 6},
+    };
+    ProbeGuard guard;
+    float got = 0.0f;
+    size_t outCount = 0;
+    std::vector<int64_t> outShape;
+    rt.forward(inputs, [&](std::span<const OutputView> outs) {
+      outCount = outs.size();
+      REQUIRE(outCount == 1);
+      outShape = outs[0].shape;
+      REQUIRE(outs[0].scalarType == 6);
+      REQUIRE(outs[0].nbytes == sizeof(float));
+      got = *static_cast<const float*>(outs[0].data);
+    });
+    REQUIRE(got == 6.75f);
+    REQUIRE(outShape == std::vector<int64_t>{1});
+    REQUIRE(guard.growCount() == 0);
+    REQUIRE(guard.stagedInputCount() == (expectStaged ? 2 : 0));
+  }
+}
+
+TEST_CASE("forward: cached TensorImpl slots retain no dangling caller buffer pointers under ASan") {
+  for (const char* path : {ADD_PTE_PATH, ADD_UNPLANNED_PTE_PATH}) {
+    EtRuntime rt(path);
+    const int64_t shape1[1] = {1};
+    {
+      auto a = std::make_unique<float>(10.0f);
+      auto b = std::make_unique<float>(20.0f);
+      InputView in1[2] = {
+          {a.get(), std::span<const int64_t>(shape1, 1), 6},
+          {b.get(), std::span<const int64_t>(shape1, 1), 6},
+      };
+      float out1 = 0.0f;
+      rt.forward(in1, [&](std::span<const OutputView> outs) {
+        out1 = *static_cast<const float*>(outs[0].data);
+      });
+      REQUIRE(out1 == 30.0f);
+      // Both caller buffers are freed on scope exit before the next forward().
+    }
+    // Second forward hits the cached static-shape path with fresh buffers.
+    auto a2 = std::make_unique<float>(7.0f);
+    auto b2 = std::make_unique<float>(8.0f);
+    InputView in2[2] = {
+        {a2.get(), std::span<const int64_t>(shape1, 1), 6},
+        {b2.get(), std::span<const int64_t>(shape1, 1), 6},
+    };
+    float out2 = 0.0f;
+    rt.forward(in2, [&](std::span<const OutputView> outs) {
+      out2 = *static_cast<const float*>(outs[0].data);
+    });
+    REQUIRE(out2 == 15.0f);
+  }
+}
+
+TEST_CASE("forward: shape cache recovers cleanly after an invalid shape and rejects rank > 16") {
+  EtRuntime rt(ADD_PTE_PATH);
+  float a = 1.0f, b = 2.0f;
+  // 1) Warm valid shape cache with {1}.
+  std::vector<InputDesc> valid = {{&a, {1}, 6}, {&b, {1}, 6}};
+  REQUIRE(*static_cast<const float*>(rt.forward(valid).outputs()[0].data) == 3.0f);
+
+  // 2) Oversized shape must miss the cache and throw invalid_argument.
+  std::vector<float> big(64, 1.0f);
+  std::vector<InputDesc> oversized = {{big.data(), {64}, 6}, {&b, {1}, 6}};
+  REQUIRE_THROWS_AS(rt.forward(oversized), std::invalid_argument);
+
+  // 3) Rank > kTensorDimensionLimit (16) must throw invalid_argument cleanly.
+  std::vector<int64_t> highRank(17, 1);
+  std::vector<InputDesc> rankTooHigh = {{&a, highRank, 6}, {&b, {1}, 6}};
+  REQUIRE_THROWS_AS(rt.forward(rankTooHigh), std::invalid_argument);
+
+  // 4) Subsequent valid call still succeeds with exact output.
+  a = 5.0f;
+  b = 6.0f;
+  REQUIRE(*static_cast<const float*>(rt.forward(valid).outputs()[0].data) == 11.0f);
+}
