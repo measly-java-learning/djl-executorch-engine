@@ -24,7 +24,6 @@
 #include <sys/stat.h>
 
 #include <executorch/extension/module/module.h>
-#include <executorch/extension/tensor/tensor.h>
 #include <executorch/extension/threadpool/threadpool.h>
 #include <executorch/runtime/backend/backend_options_map.h>
 #include <executorch/runtime/backend/interface.h>
@@ -39,6 +38,9 @@
 #endif
 
 #include <algorithm>
+#include <climits>
+#include <optional>
+#include <executorch/runtime/core/exec_aten/util/dim_order_util.h>
 
 #include "dtype_size.h"
 #include "et_probes.h"
@@ -47,8 +49,6 @@
 namespace measly::et {
 
 using executorch::extension::Module;
-using executorch::extension::from_blob;
-using executorch::extension::TensorPtr;
 using executorch::runtime::BackendOptions;
 using executorch::runtime::EValue;
 using executorch::runtime::LoadBackendOptionsMap;
@@ -195,11 +195,26 @@ std::unique_ptr<executorch::runtime::EventTracer> makeTracer(
 
 }  // namespace
 
+struct InputSlot {
+  // Reusable layout metadata backing `impl`. Capacity is preserved across calls so steady-state
+  // inference allocates zero heap memory. Re-initialized only on first call or shape change.
+  std::vector<int64_t> cachedShape;
+  std::vector<executorch::aten::SizesType> sizes;
+  std::vector<executorch::aten::StridesType> strides;
+  std::vector<executorch::aten::DimOrderType> dimOrder;
+  size_t cachedNbytes = 0;
+  bool initialized = false;
+  std::optional<executorch::aten::TensorImpl> impl;
+};
+
 struct MethodSlot {
   // Non-owning pointer into RuntimeState::module's loaded "forward" Method, cached once at load so
   // forward() never pays Module::execute()'s unordered_map<std::string, MethodHolder> lookup or
   // per-call std::vector<EValue> output copy.
   executorch::runtime::Method* method = nullptr;
+  // Pre-allocated input slots (one per declared model input), replacing per-call from_blob()
+  // TensorPtr heap allocations and shared_ptr refcount churn.
+  std::vector<InputSlot> inputSlots;
   // Reusable output descriptors populated from method->get_output(i) for forwardBorrowed().
   // Capacity is preserved across calls so steady state performs zero heap allocations.
   std::vector<OutputView> outputViews;
@@ -482,6 +497,7 @@ EtRuntime::EtRuntime(
   state_->forwardSlot.method = *loadedMethod;
   state_->forwardSlot.outputViews.resize(state_->forwardSlot.method->outputs_size());
   state_->meta = buildMethodMeta(state_->module);
+  state_->forwardSlot.inputSlots.resize(static_cast<size_t>(state_->meta.numInputs));
 
   // This engine builds a tensor for every input (forward() has only from_blob), so a method with a
   // non-tensor input -- a prim int/double/bool, or None -- cannot be driven correctly through it:
@@ -538,16 +554,53 @@ size_t EtRuntime::stagingBytes() const {
 
 namespace {
 
+// Validates shape dimensions and computes total byte count for an input tensor. Throws
+// std::invalid_argument on negative dimension, int32 SizesType overflow, size_t byte-count
+// overflow, or exceeding the model's declared byte bound.
+size_t validateShapeAndNbytes(const MethodMeta& meta, size_t i, const InputView& in) {
+  size_t actual = dtypeSize(in.scalarType);
+  if (in.shape.size() > executorch::runtime::kTensorDimensionLimit) {
+    throw std::invalid_argument(
+        "EtRuntime: input " + std::to_string(i) + nameSuffix(meta, i) + " has rank " +
+        std::to_string(in.shape.size()) + " exceeding ExecuTorch limit (" +
+        std::to_string(executorch::runtime::kTensorDimensionLimit) + ")");
+  }
+  for (int64_t d : in.shape) {
+    if (d < 0) {
+      throw std::invalid_argument(
+          "EtRuntime: input " + std::to_string(i) + nameSuffix(meta, i) +
+          " has a negative shape dimension (" + std::to_string(d) + ")");
+    }
+    const size_t ud = static_cast<size_t>(d);
+    if (ud != 0 && actual > SIZE_MAX / ud) {
+      throw std::invalid_argument(
+          "EtRuntime: input " + std::to_string(i) + nameSuffix(meta, i) +
+          "'s shape overflows when computing its byte count");
+    }
+    actual *= ud;
+  }
+  if (i < meta.inputNbytes.size() && actual > meta.inputNbytes[i]) {
+    throw std::invalid_argument(
+        "EtRuntime: input " + std::to_string(i) + nameSuffix(meta, i) + " is " +
+        std::to_string(actual) + " bytes but the model declares at most " +
+        std::to_string(meta.inputNbytes[i]));
+  }
+  for (int64_t d : in.shape) {
+    if (d > INT32_MAX) {
+      throw std::invalid_argument(
+          "EtRuntime: input " + std::to_string(i) + nameSuffix(meta, i) +
+          " has dimension (" + std::to_string(d) + ") exceeding int32 SizesType limit");
+    }
+  }
+  return actual;
+}
+
 void runMethodForward(RuntimeState& state, std::span<const InputView> inputs) {
   auto* method = state.forwardSlot.method;
-  // Stage A-1: still uses from_blob (replaced in A-2 if benchmarks justify it) so the impact of
-  // direct Method* dispatch + borrowed InputView/OutputView is isolated cleanly.
-  std::vector<std::vector<executorch::aten::SizesType>> shapes(inputs.size());
-  std::vector<TensorPtr> tensors;
-  tensors.reserve(inputs.size());
+  auto& inputSlots = state.forwardSlot.inputSlots;
+
   for (size_t i = 0; i < inputs.size(); ++i) {
     const auto& in = inputs[i];
-    shapes[i].assign(in.shape.begin(), in.shape.end());
 
     // The dtype has to match the model's before it can be trusted to size anything: `actual` below
     // is dtypeSize(caller's code) x shape product, so a caller claiming FLOAT32 over a FLOAT16
@@ -563,38 +616,58 @@ void runMethodForward(RuntimeState& state, std::span<const InputView> inputs) {
           std::to_string(static_cast<int>(state.meta.inputScalarTypes[i])));
     }
 
-    size_t actual = dtypeSize(in.scalarType);
-    for (int64_t d : in.shape) {
-      if (d < 0) {
-        throw std::invalid_argument(
-            "EtRuntime: input " + std::to_string(i) + nameSuffix(state.meta, i) +
-            " has a negative shape dimension (" + std::to_string(d) + ")");
-      }
-      const size_t ud = static_cast<size_t>(d);
-      if (ud != 0 && actual > SIZE_MAX / ud) {
-        throw std::invalid_argument(
-            "EtRuntime: input " + std::to_string(i) + nameSuffix(state.meta, i) +
-            "'s shape overflows when computing its byte count");
-      }
-      actual *= ud;
+    if (i >= inputSlots.size()) {
+      // Caller passed more inputs than the model declares: still validate shape so malformed
+      // inputs report invalid_argument, then reject with the same runtime_error as set_input().
+      (void)validateShapeAndNbytes(state.meta, i, in);
+      throw std::runtime_error("EtRuntime: forward() failed");
     }
 
-    if (i < state.meta.inputNbytes.size() && actual > state.meta.inputNbytes[i]) {
-      throw std::invalid_argument(
-          "EtRuntime: input " + std::to_string(i) + nameSuffix(state.meta, i) + " is " +
-          std::to_string(actual) + " bytes but the model declares at most " +
-          std::to_string(state.meta.inputNbytes[i]));
+    auto& slot = inputSlots[i];
+    const bool shapeHit =
+        slot.initialized && slot.cachedShape.size() == in.shape.size() &&
+        std::equal(slot.cachedShape.begin(), slot.cachedShape.end(), in.shape.begin());
+
+    if (!shapeHit) {
+      const size_t actual = validateShapeAndNbytes(state.meta, i, in);
+      const size_t ndim = in.shape.size();
+      slot.sizes.resize(ndim);
+      slot.dimOrder.resize(ndim);
+      slot.strides.resize(ndim);
+      for (size_t k = 0; k < ndim; ++k) {
+        slot.sizes[k] = static_cast<executorch::aten::SizesType>(in.shape[k]);
+        slot.dimOrder[k] = static_cast<executorch::aten::DimOrderType>(k);
+      }
+      executorch::runtime::dim_order_to_stride_nocheck(
+          slot.sizes.data(), slot.dimOrder.data(), ndim, slot.strides.data());
+      slot.impl.emplace(
+          static_cast<executorch::aten::ScalarType>(in.scalarType),
+          static_cast<ssize_t>(ndim),
+          slot.sizes.data(),
+          nullptr,
+          slot.dimOrder.data(),
+          slot.strides.data(),
+          executorch::aten::TensorShapeDynamism::DYNAMIC_BOUND);
+      slot.cachedShape.assign(in.shape.begin(), in.shape.end());
+      slot.cachedNbytes = actual;
+      slot.initialized = true;
     }
 
+    const size_t actual = slot.cachedNbytes;
+    const bool planned = state.meta.inputMemoryPlanned[i] != 0;
     const void* blob = in.data;
-    if (i < state.meta.inputMemoryPlanned.size() && state.meta.inputMemoryPlanned[i] == 0) {
-      auto& slot = *state.staging[i];
+    if (!planned) {
+      // Unplanned (borrowed) input: stage into the grow-only, 64-byte-aligned, kStagingPadding-padded
+      // slot. XNNPACK's documented over-read lands in our slack on every microarchitecture, and the
+      // pointer ExecuTorch retains is engine-owned for the lifetime of the Method (§4 lifetime hazard
+      // closed by construction). The memcpy is the accepted safety cost of the borrow path.
+      auto& staging = *state.staging[i];
       const size_t needed = actual + kStagingPadding;
-      void* dst = slot.data();
-      if (needed > slot.capacity()) {
-        const size_t old = slot.capacity();
-        dst = slot.ensure(needed);
-        ET_PROBE_STAGING_GROW(i, old, slot.capacity());
+      void* dst = staging.data();
+      if (needed > staging.capacity()) {
+        const size_t old = staging.capacity();
+        dst = staging.ensure(needed);
+        ET_PROBE_STAGING_GROW(i, old, staging.capacity());
       }
       std::memcpy(dst, in.data, actual);
       ET_PROBE_STAGING_INPUT(i, actual, 0, 1);
@@ -603,10 +676,14 @@ void runMethodForward(RuntimeState& state, std::span<const InputView> inputs) {
       ET_PROBE_STAGING_INPUT(i, actual, 1, 0);
     }
 
-    tensors.push_back(from_blob(
-        const_cast<void*>(blob), shapes[i],
-        static_cast<executorch::aten::ScalarType>(in.scalarType)));
-    if (method->set_input(EValue(tensors[i]), i) != executorch::runtime::Error::Ok) {
+    slot.impl->set_data(const_cast<void*>(blob));
+    const auto err = method->set_input(EValue(executorch::aten::Tensor(&*slot.impl)), i);
+    if (planned) {
+      // Method::set_input copied the planned input into its arena; clear the borrowed caller
+      // pointer immediately so RuntimeState never retains a dangling pointer between calls.
+      slot.impl->set_data(nullptr);
+    }
+    if (err != executorch::runtime::Error::Ok) {
       throw std::runtime_error("EtRuntime: forward() failed");
     }
   }
