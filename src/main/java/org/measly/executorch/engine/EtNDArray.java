@@ -49,6 +49,21 @@ public class EtNDArray extends NDArrayAdapter {
         return data.duplicate().order(ByteOrder.nativeOrder()).rewind();
     }
 
+    /**
+     * Returns the backing direct buffer directly without allocating a duplicate when it spans the
+     * full buffer (position 0, limit == capacity). For internal hot-path use only: JNI's
+     * {@code GetDirectBufferAddress} reads only the base pointer and never mutates buffer state.
+     */
+    ByteBuffer rawDirectBuffer() {
+        if (isClosed) {
+            throw new IllegalStateException("EtNDArray has been closed");
+        }
+        if (data.isDirect() && data.position() == 0 && data.limit() == data.capacity()) {
+            return data;
+        }
+        return toByteBuffer();
+    }
+
     @Override
     public void intern(NDArray replaced) {
         throw new UnsupportedOperationException("ExecuTorch NDArray does not support intern");
