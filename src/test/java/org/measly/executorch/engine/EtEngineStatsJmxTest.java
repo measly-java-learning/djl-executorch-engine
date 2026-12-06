@@ -4,8 +4,15 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import ai.djl.Model;
+import ai.djl.ndarray.NDList;
+import ai.djl.ndarray.NDManager;
+import ai.djl.ndarray.types.Shape;
 import java.lang.management.ManagementFactory;
+import java.nio.file.Paths;
+import java.util.Map;
 import javax.management.MBeanServer;
 import javax.management.ObjectName;
 import javax.management.openmbean.CompositeData;
@@ -60,5 +67,49 @@ class EtEngineStatsJmxTest {
     void unregisterIsSafeWhenNotRegistered() {
         assertDoesNotThrow(EtEngineStats::unregisterMBean);
         assertDoesNotThrow(EtEngineStats::unregisterMBean);
+    }
+
+    @Test
+    void exposesProfiledModelTelemetryAndOperatorTimingsAsCompositeData() throws Exception {
+        TestSupport.assumeNativeAvailable();
+        assumeTrue(EtEngine.devtoolsAvailable(), "devtools not provisioned here");
+
+        EtEngineStats.registerMBean();
+        try (Model model = Model.newInstance("jmx-profiled-conv", "ExecuTorch")) {
+            model.load(
+                    Paths.get("native/spike"),
+                    "conv",
+                    Map.of(EtEngine.PROFILING_OPTION, "true"));
+            try (NDManager manager = NDManager.newBaseManager("ExecuTorch");
+                    NDList inputs = new NDList(manager.ones(new Shape(1, 3, 16, 16)));
+                    NDList outputs = model.getBlock().forward(null, inputs, false)) {
+                assertNotNull(outputs);
+            }
+
+            MBeanServer server = ManagementFactory.getPlatformMBeanServer();
+            CompositeData snapshot = (CompositeData) server.getAttribute(name(), "Snapshot");
+            CompositeData[] models = (CompositeData[]) snapshot.get("models");
+            assertNotNull(models);
+
+            CompositeData target = null;
+            for (CompositeData m : models) {
+                if ("jmx-profiled-conv".equals(m.get("name"))) {
+                    target = m;
+                    break;
+                }
+            }
+            assertNotNull(target, "profiled model must appear in JMX snapshot");
+            assertEquals(Boolean.TRUE, target.get("profiling"));
+            assertTrue(((Long) target.get("profileEventBlocks")) >= 1L);
+            assertEquals(-1L, target.get("profileDebugBufferUsedBytes"));
+            CompositeData[] ops = (CompositeData[]) target.get("operatorTimings");
+            assertNotNull(ops);
+            assertTrue(ops.length > 0, "expected operatorTimings CompositeData entries");
+            assertNotNull(ops[0].get("name"));
+            assertNotNull(ops[0].get("delegate"));
+            assertTrue(((Long) ops[0].get("callCount")) >= 1L);
+        } finally {
+            EtEngineStats.unregisterMBean();
+        }
     }
 }
