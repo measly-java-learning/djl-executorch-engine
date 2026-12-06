@@ -221,6 +221,34 @@ delegate at load time, so modes compose freely and load order is irrelevant. An 
 >
 > Ratios on larger hosts are unmeasured.
 
+### `loadMode`
+
+Selects how ExecuTorch loads the `.pte` file from disk (`Module::LoadMode`). Set it per model on
+the criteria, or JVM-wide with the `ai.djl.executorch.load_mode` system property:
+
+```java
+Criteria.builder()
+        .optEngine("ExecuTorch")
+        .optOption(EtEngine.LOAD_MODE_OPTION, "mmap_madvise") // or "file", "mmap", "mmap_mlock", "mmap_mlock_ignore_errors"
+        // ...
+        .build();
+```
+
+- `file` *(default)* — reads the `.pte` file into private heap memory (`FileDataLoader`). Safe
+  even if the file on disk is replaced or truncated after load.
+- `mmap` — memory-maps the `.pte` without locking pages (`MmapDataLoader::NoMlock`). Avoids the
+  load-time read copy and allows multiple model instances to share clean OS page-cache pages for
+  unpacked/non-delegated weight segments.
+- `mmap_madvise` — memory-maps with `madvise(MADV_WILLNEED | MADV_SEQUENTIAL)` (plus `F_RDADVISE`
+  on Apple platforms; plain `mmap` on Windows) to prefetch pages eagerly without pinning RAM.
+- `mmap_mlock` / `mmap_mlock_ignore_errors` — memory-maps and pins pages with `mlock()` (failing
+  or ignoring `mlock()` errors respectively).
+
+> **Note:** Under any `mmap*` mode, do not truncate or overwrite the `.pte` file in place while
+> the model is loaded (replace atomically via rename, or close the model first). An unrecognised
+> *option* fails the model load; an unrecognised *property* logs a warning and falls back to
+> `file`.
+
 ### Allocator (`LD_PRELOAD`)
 
 Not an engine option — a JVM launch-time choice, since the engine is a shared library loaded into

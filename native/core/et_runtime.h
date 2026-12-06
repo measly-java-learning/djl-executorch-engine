@@ -97,6 +97,15 @@ struct OpTiming {
   uint64_t maxNanos = 0;
 };
 
+// Model file loading strategy, matching executorch::extension::Module::LoadMode.
+enum class LoadMode : int {
+  File = 0,                      // Read whole .pte into heap memory (FileDataLoader)
+  Mmap = 1,                      // Memory-map .pte without mlock (MmapDataLoader::NoMlock)
+  MmapUseMlock = 2,              // Memory-map + mlock; fail load if mlock fails
+  MmapUseMlockIgnoreErrors = 3,  // Memory-map + mlock; ignore mlock failure
+  MmapUseMadvise = 4,            // Memory-map + madvise(MADV_WILLNEED | MADV_SEQUENTIAL)
+};
+
 // Profiling verbosity level, matching executorch::runtime::EventTracerProfilingLevel.
 enum class ProfilingLevel : int {
   AllEvents = 0,   // kProfileAllEvents (default)
@@ -177,12 +186,12 @@ class EtRuntime {
   // Throws when the linked runtime has no event tracer -- profiling that silently records nothing
   // is worse than a failed load.
   explicit EtRuntime(const std::string& ptePath, int workspaceSharingMode = -1,
-                     bool traceEvents = false);
+                     bool traceEvents = false, LoadMode loadMode = LoadMode::File);
   // Rich profiling configuration overload. Validates config invariants before constructing Module
-  // (throws std::invalid_argument on inconsistent config, std::runtime_error when devtools is
-  // unavailable or the file sink cannot be opened).
+  // (throws std::invalid_argument on inconsistent config or invalid LoadMode, std::runtime_error
+  // when devtools is unavailable or the file sink cannot be opened).
   EtRuntime(const std::string& ptePath, int workspaceSharingMode,
-            const ProfilingConfig& profiling);
+            const ProfilingConfig& profiling, LoadMode loadMode = LoadMode::File);
   ~EtRuntime();
   EtRuntime(const EtRuntime&) = delete;
   EtRuntime& operator=(const EtRuntime&) = delete;

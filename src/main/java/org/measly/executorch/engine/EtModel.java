@@ -53,6 +53,7 @@ public class EtModel extends BaseModel {
         // intra-op seal below so a bad option here fails fast, before anything irreversible happens.
         int workspaceSharingMode =
                 EtWorkspaceSharing.resolve(options, System.getProperty(EtWorkspaceSharing.PROPERTY));
+        int loadMode = EtLoadMode.resolve(options, System.getProperty(EtLoadMode.PROPERTY));
         // Per-model, like the sharing mode: resolved fresh on every load, nothing sealed. Throws
         // IllegalArgumentException for any bad or inconsistent option, before anything irreversible.
         EtProfilingConfig profilingConfig = EtProfilingConfig.fromOptions(options);
@@ -67,8 +68,11 @@ public class EtModel extends BaseModel {
         // load submits work to the pool.
         EtEngine.sealIntraOpThreads();
         logger.info(
-                "model {} workspaceSharingMode={} profiling={}",
-                getName(), EtWorkspaceSharing.name(workspaceSharingMode), profiling);
+                "model {} workspaceSharingMode={} loadMode={} profiling={}",
+                getName(),
+                EtWorkspaceSharing.name(workspaceSharingMode),
+                EtLoadMode.name(loadMode),
+                profiling);
         // Not unit-tested below this point: loadModule/methodMeta/destroy require the native library
         // (integration-tested via EtModelTest#loadAndForwardAddModel).
         // Before loadModule, never after: that call constructs the native runtime, whose ctor calls
@@ -97,6 +101,7 @@ public class EtModel extends BaseModel {
                     EtNative.loadModuleWithProfiling(
                             modelFile.toString(),
                             workspaceSharingMode,
+                            loadMode,
                             true,
                             profilingConfig.getProfilingLevel().nativeCode(),
                             profilingConfig.getDebugLogLevel().nativeCode(),
@@ -107,7 +112,9 @@ public class EtModel extends BaseModel {
                             filterNames,
                             filterIds);
         } else {
-            handle = EtNative.loadModule(modelFile.toString(), workspaceSharingMode, false);
+            handle =
+                    EtNative.loadModule(
+                            modelFile.toString(), workspaceSharingMode, false, loadMode);
         }
         EtMethodMeta meta;
         try {

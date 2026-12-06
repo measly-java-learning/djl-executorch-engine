@@ -983,3 +983,26 @@ TEST_CASE("forward: shape cache recovers cleanly after an invalid shape and reje
   b = 6.0f;
   REQUIRE(*static_cast<const float*>(rt.forward(valid).outputs()[0].data) == 11.0f);
 }
+
+TEST_CASE("loadMode: File, Mmap, MmapUseMadvise, and MmapUseMlockIgnoreErrors all execute cleanly") {
+  const LoadMode modes[] = {
+      LoadMode::File,
+      LoadMode::Mmap,
+      LoadMode::MmapUseMlockIgnoreErrors,
+      LoadMode::MmapUseMadvise,
+  };
+  for (LoadMode mode : modes) {
+    EtRuntime rt(ADD_PTE_PATH, -1, /*traceEvents=*/false, mode);
+    float a = 3.25f, b = 4.75f;
+    std::vector<InputDesc> inputs = {{&a, {1}, 6}, {&b, {1}, 6}};
+    ForwardResult res = rt.forward(inputs);
+    REQUIRE(res.outputs().size() == 1);
+    REQUIRE(*static_cast<const float*>(res.outputs()[0].data) == 8.0f);
+  }
+}
+
+TEST_CASE("loadMode: unrecognized enum value is rejected with invalid_argument") {
+  REQUIRE_THROWS_AS(
+      EtRuntime(ADD_PTE_PATH, -1, /*traceEvents=*/false, static_cast<LoadMode>(99)),
+      std::invalid_argument);
+}

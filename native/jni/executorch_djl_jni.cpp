@@ -193,16 +193,28 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
 // something enforced.
 extern "C" JNIEXPORT jlong JNICALL
 Java_org_measly_executorch_jni_EtNative_loadModule(
-    JNIEnv* env, jclass, jstring ptePath, jint workspaceSharingMode, jboolean profiling) {
+    JNIEnv* env, jclass, jstring ptePath, jint workspaceSharingMode, jboolean profiling,
+    jint loadMode) {
+  if (ptePath == nullptr) {
+    throwIllegalArgument(env, "ptePath must not be null");
+    return 0;
+  }
   const char* path = env->GetStringUTFChars(ptePath, nullptr);
+  if (path == nullptr) {
+    return 0;  // OOM: exception already pending
+  }
   std::string p(path);
   env->ReleaseStringUTFChars(ptePath, path);
   try {
-    // No range check here: the Java layer emits only -1/0/1/2, and any other value is deliberately
-    // passed through so ExecuTorch rejects it at delegate init. et_runtime_test.cpp relies on that
-    // to prove the runtime spec reaches the XNNPACK backend.
+    // No workspaceSharingMode range check here: the Java layer emits only -1/0/1/2, and any other
+    // value is deliberately passed through so ExecuTorch rejects it at delegate init.
+    // et_runtime_test.cpp relies on that to prove the runtime spec reaches the XNNPACK backend.
     return reinterpret_cast<jlong>(new EtRuntime(
-        p, static_cast<int>(workspaceSharingMode), profiling == JNI_TRUE));
+        p, static_cast<int>(workspaceSharingMode), profiling == JNI_TRUE,
+        static_cast<measly::et::LoadMode>(loadMode)));
+  } catch (const std::invalid_argument& e) {
+    env->ThrowNew(g_illegalArgumentExceptionClass, e.what());
+    return 0;
   } catch (const std::exception& e) {
     throwJava(env, "EtRuntime load failed", &e);
     return 0;
@@ -215,6 +227,7 @@ Java_org_measly_executorch_jni_EtNative_loadModuleWithProfiling(
     jclass,
     jstring ptePath,
     jint workspaceSharingMode,
+    jint loadMode,
     jboolean profilingEnabled,
     jint profilingLevel,
     jint debugLogLevel,
@@ -297,7 +310,9 @@ Java_org_measly_executorch_jni_EtNative_loadModuleWithProfiling(
   }
 
   try {
-    return reinterpret_cast<jlong>(new EtRuntime(p, static_cast<int>(workspaceSharingMode), cfg));
+    return reinterpret_cast<jlong>(new EtRuntime(
+        p, static_cast<int>(workspaceSharingMode), cfg,
+        static_cast<measly::et::LoadMode>(loadMode)));
   } catch (const std::invalid_argument& e) {
     env->ThrowNew(g_illegalArgumentExceptionClass, e.what());
     return 0;

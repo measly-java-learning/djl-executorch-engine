@@ -24,7 +24,21 @@ public final class EtNative {
     private EtNative() {}
 
     /**
-     * Loads a .pte.
+     * Loads a .pte with explicit file loading strategy.
+     *
+     * @param ptePath path to the model file
+     * @param workspaceSharingMode XNNPACK workspace sharing for this model: 0=Disabled, 1=PerModel,
+     *     2=Global, -1 to send no spec and leave the runtime default in force
+     * @param profiling attach an ETDump event tracer to this model
+     * @param loadMode model file load mode: 0=File, 1=Mmap, 2=MmapUseMlock,
+     *     3=MmapUseMlockIgnoreErrors, 4=MmapUseMadvise
+     * @return the native handle
+     */
+    public static native long loadModule(
+            String ptePath, int workspaceSharingMode, boolean profiling, int loadMode);
+
+    /**
+     * Loads a .pte using the default {@code File} load mode.
      *
      * @param ptePath path to the model file
      * @param workspaceSharingMode XNNPACK workspace sharing for this model: 0=Disabled, 1=PerModel,
@@ -32,13 +46,16 @@ public final class EtNative {
      * @param profiling attach an ETDump event tracer to this model
      * @return the native handle
      */
-    public static native long loadModule(String ptePath, int workspaceSharingMode, boolean profiling);
+    public static long loadModule(String ptePath, int workspaceSharingMode, boolean profiling) {
+        return loadModule(ptePath, workspaceSharingMode, profiling, 0);
+    }
 
     /**
      * Loads a .pte with full profiling configuration.
      *
      * @param ptePath path to the model file
      * @param workspaceSharingMode XNNPACK workspace sharing: -1/0/1/2
+     * @param loadMode model file load mode: 0..4
      * @param profilingEnabled attach an ETDump event tracer
      * @param profilingLevel 0=AllEvents, 1=MethodOnly
      * @param debugLogLevel 0=None, 1=ProgramOutputs, 2=IntermediateOutputs
@@ -53,6 +70,7 @@ public final class EtNative {
     public static native long loadModuleWithProfiling(
             String ptePath,
             int workspaceSharingMode,
+            int loadMode,
             boolean profilingEnabled,
             int profilingLevel,
             int debugLogLevel,
