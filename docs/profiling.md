@@ -1,18 +1,30 @@
 # Profiling ExecuTorch models (opt-in ETDump)
 
 ExecuTorch's event tracer is available in this engine as a **per-model, load-time opt-in**. A
-profiled model records one event block per forward into an ETDump buffer; the caller pulls the
-bytes whenever it wants and analyzes them offline with ExecuTorch's Python **Inspector** — the same
-tool upstream uses. This page is the "how"; the measurement that decided the shipping architecture
-(one artifact, profiling as a runtime opt-in) is in [benchmarking.md](benchmarking.md), and the
-build/capability mechanics are in the design spec
+profiled model records one event block per forward into an ETDump buffer. Callers can:
+
+- **Inspect in-process in Java** via `EtModel.profileReport()` (`org.measly.executorch.profiling`),
+  which parses the ETDump FlatBuffer directly with zero extra runtime dependencies, prints an ASCII
+  operator/delegate table (`formatTable()`), and exports Perfetto/Chrome-Trace JSON
+  (`toChromeTraceJson()`).
+- **Monitor live without draining** via `EtEngineStats.snapshot()` / JMX
+  (`EtModelStats#getProfileEventBlocks()`, `getProfileDebugBufferUsedBytes()`,
+  `getOperatorTimings()`).
+- **Analyze offline with ExecuTorch's Python Inspector** by writing `etModel.etDump()` (or
+  `report.rawBytes()`) alongside an ETRecord emitted at export time.
+
+This page is the "how"; the measurement that decided the shipping architecture (one artifact,
+profiling as a runtime opt-in) is in [benchmarking.md](benchmarking.md), and the original
+build/capability mechanics are in
 [`2026-08-24-executorch-devtools-profiling-design.md`](superpowers/specs/2026-08-24-executorch-devtools-profiling-design.md).
 
 ## Enabling
 
-Attach the tracer to one model at load time with the per-model DJL option:
+Attach the tracer to one model at load time either with the simple boolean option or via the
+type-safe `EtProfilingConfig` builder:
 
 ```java
+// Minimal opt-in:
 Criteria<..., ...> criteria =
         Criteria.builder()
                 .setTypes(...)
@@ -20,10 +32,25 @@ Criteria<..., ...> criteria =
                 .optModelPath(...)
                 .optOption(EtEngine.PROFILING_OPTION, "true")   // or "false" (the default)
                 .build();
+
+// Advanced opt-in (bounded static buffer + debug output capture):
+EtProfilingConfig profiling =
+        EtProfilingConfig.builder()
+                .profilingLevel(EtProfilingLevel.ALL_EVENTS)        // or METHOD_ONLY
+                .etdumpBufferBytes(262_144L)                        // 0 = dynamic; >= 131,521 = bounded static
+                .debugLogLevel(EtDebugLogLevel.PROGRAM_OUTPUTS)     // NONE | PROGRAM_OUTPUTS | INTERMEDIATE_OUTPUTS
+                .memoryDebugBuffer(65_536L)                         // or .fileDebugSink(Path.of("debug.bin"), 1_048_576L)
+                .build();
+profiling.applyTo(criteriaBuilder);
 ```
 
-The option key is published as `EtEngine.PROFILING_OPTION`; accepted values are case-insensitive
-`true`/`false`, and anything else fails the load.
+All profiling options are published on `EtEngine` (`PROFILING_OPTION`, `PROFILING_LEVEL_OPTION`,
+`PROFILING_DEBUG_LEVEL_OPTION`, `PROFILING_BUFFER_BYTES_OPTION`,
+`PROFILING_DEBUG_BUFFER_BYTES_OPTION`, `PROFILING_DEBUG_FILE_OPTION`,
+`PROFILING_DEBUG_FILE_MAX_BYTES_OPTION`, `PROFILING_DELEGATE_FILTER_OPTION`). Unrecognized values or
+inconsistent combinations (such as sub-options without `profiling=true`, a static buffer below
+`131,521` bytes, or debug output logging without a data sink) fail the load loudly with
+`IllegalArgumentException`.
 
 **There is deliberately no JVM property counterpart**, unlike `workspaceSharingMode`. A property
 would let one JVM flag attach an event tracer to every model in the process — including models
@@ -31,31 +58,57 @@ whose owner never pulls the dump — and an ETDump grows across every forward un
 Profiling is a diagnostic with a real memory cost, so enabling it is a decision at the load site
 and nowhere else. The absence is the design, not an omission (stated the same way in `EtProfiling`).
 
-## Pulling the dump
+## Pulling & inspecting the dump in Java
 
 ```java
-byte[] dump = ((EtModel) zooModel.getWrappedModel()).etDump();
+EtModel etModel = (EtModel) zooModel.getWrappedModel();
+
+// Option 1: pull and parse in-process (zero extra dependencies, auto-applies PAL tick-to-ns ratio)
+EtDumpReport report = etModel.profileReport();
+System.out.println(report.formatTable());
+Files.writeString(Path.of("trace.json"), report.toChromeTraceJson()); // open at https://ui.perfetto.dev/
+Files.write(Path.of("model.etdump"), report.rawBytes());             // optional: offline Python Inspector
+
+// Option 2: pull raw ETDump bytes directly
+byte[] dump = etModel.etDump();
+
+// Option 3: inspect captured debug tensor bytes when memoryDebugBuffer(...) was configured
+byte[] debugBuf = etModel.etDumpDebugBuffer();
 ```
 
-`EtModel.etDump()` returns the finalized ETDump covering **every forward since the last call**, as a
-fresh `byte[]` (never null):
+`EtModel.etDump()` (and `profileReport()`, which calls it) returns the finalized ETDump covering
+**every forward since the last call**:
 
-- The buffer **grows across forwards until pulled** — a long-running profiled model should be
-  drained periodically.
+- **Dynamic vs. bounded static ETDump buffer:** By default (`etdumpBufferBytes == 0`) the buffer
+  grows dynamically on the heap until pulled. Setting `etdumpBufferBytes >= 131_521` (the minimum
+  enforced by ExecuTorch's `ETDumpGen` static allocator) keeps memory strictly bounded; pulling
+  rewinds the static buffer cleanly for the next cycle.
 - **Pulling is the drain**: the forward after a pull starts a fresh dump, so two pulls with no
   forward between them return equal bytes and the buffer never accumulates unboundedly.
-- Empty when the model was not loaded with `PROFILING_OPTION`, or when no forward has run since the
-  last call.
+- Empty (`new byte[0]` / `EtDumpReport.empty()`) when the model was not loaded with profiling, or
+  when no forward has run since the last call.
+- **Delegate profiling:** On ExecuTorch `1.6.0-1`, XNNPACK's `XNNProfiler` is active in the shipped
+  `devtools` runtime and emits per-kernel delegate events (e.g., `Convolution (NHWC, F32) IGEMM`,
+  `Transpose`) alongside top-level `Method::execute` and `DELEGATE_CALL` events.
+- **Live non-destructive monitoring (JMX / `EtEngineStats`):** Polling `EtEngineStats.snapshot()`
+  reads `EtModelStats#getProfileEventBlocks()`, `getProfileDebugBufferUsedBytes()`, and
+  `getOperatorTimings()` without draining or mutating the ETDump buffer.
 - **Threading:** pull only from the thread that owns the model, or with no forward in flight. A
   pull concurrent with a forward races on the native dump state (`dumpFinalized`,
   `everForwarded`, `lastDump`) and on `ETDumpGen`, which upstream does not document as
   thread-safe; the lock `EtSymbolBlock.etDump()` takes serializes a pull against `close()` only,
   and the forward path is deliberately lock-free. The repo's one-model-per-thread `forward()` rule
   already implies it; the dump API makes it explicit.
-- There is no `writeEtDump(Path)` convenience — it is `Files.write(path, dump)` at the call site.
 
 The pulled bytes are a size-prefixed flatbuffer (root built with `start_as_root_with_size`, so the
-`ED00` identifier sits within the first 16 bytes).
+`ED00` identifier sits within the first 16 bytes). Offline `.etdump` files can also be parsed in Java
+via `EtDumpParser.parse(Path)`.
+
+Try the runnable demo immediately from a fresh checkout (no export step needed):
+
+```bash
+./gradlew :example:runProfilingExample
+```
 
 ## Platforms
 
@@ -82,10 +135,10 @@ Verified on real hardware at pin v1.4.1-3, not inferred from the pin's contents:
 
 | platform | runtime | evidence |
 | --- | --- | --- |
-| `linux-x86_64` | `devtools`, `event_tracer=on` | native QA (ASan/LSan/UBSan) 45 cases / 210 assertions, leak harness 3/3; JVM suite green |
-| `linux-aarch64` | `devtools`, `event_tracer=on` | same QA figures on the radxa host; `ProfilingIT`'s devtools-**present** arm ran and passed |
-| `windows-x86_64` | `devtools` (static `/MT` row), `event_tracer=on` | MSVC build, static-CRT gate PASS, full JVM suite green, `openvinoTest` green; devtools-**present** arm ran and passed |
-| `macos-arm64` (pin v1.5.1-3) | `devtools`, `event_tracer=on` | Apple clang build, minos 14.0 / arm64 gate PASS; native QA (ASan/UBSan) 51 passed + 2 OpenVINO skips / 217 assertions, leak harness 3/3; full JVM suite green; devtools-**present** arm ran and passed |
+| `linux-x86_64` | `devtools`, `event_tracer=on` | native QA (ASan/LSan/UBSan), UBSan JNI gate, `ET_RUNTIME_VARIANT=logging` negative-arm CI gate, JVM suite + `openvinoTest` |
+| `linux-aarch64` | `devtools`, `event_tracer=on` | native QA (ASan/LSan/UBSan), `ProfilingIT` + `openvinoUnsupportedTest` in CI |
+| `windows-x86_64` | `devtools` (static `/MT` row), `event_tracer=on` | MSVC build, static-CRT gate, Catch2 QA, `ProfilingIT` + `openvinoTest` in CI |
+| `macos-arm64` (`v1.6.0-1`) | `devtools`, `event_tracer=on` | Apple clang build, minos 14.0 / arm64 gate PASS; native QA (ASan/UBSan) 59 passed + 2 OpenVINO skips / 277 assertions, leak harness 3/3 (untraced + dynamic + static/debug-sink); full JVM `check` + `leakTest` + `oomTest` + `openvinoUnsupportedTest` + `:example:runProfilingExample` green |
 
 Windows mattered most, because it is the only platform that can prove the ETDump buffer is released
 correctly: `get_etdump_data()` returns an aligned allocation, and flatcc allocates with
@@ -226,7 +279,7 @@ not an automated gate — a `tools/scripts/` correlation script would be exercis
 
 ## The cost
 
-Profiling rides on the shipped `linux-x86_64` `.so` — there is no second artifact. The measured
+Profiling rides on the single shipped native library on every platform — there is no second artifact. The measured
 cost of shipping a devtools runtime with **no tracer attached** (the steady state of every
 unprofiled model):
 

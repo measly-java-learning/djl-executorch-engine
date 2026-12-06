@@ -37,6 +37,14 @@ tasks.register<JavaExec>("runQuickStart") {
     workingDir = rootProject.projectDir
 }
 
+tasks.register<JavaExec>("runProfilingExample") {
+    group = "application"
+    description = "Runs the end-to-end profiling demo (table + .etdump + Perfetto trace.json)."
+    mainClass = "org.measly.example.ProfilingExample"
+    classpath = sourceSets["main"].runtimeClasspath
+    workingDir = rootProject.projectDir
+}
+
 tasks.test { useJUnitPlatform() }
 
 // Model artifacts are generated on demand into this directory (see the exportModels task, Task 3).
@@ -58,6 +66,24 @@ val exportModels = tasks.register<Exec>("exportModels") {
     doFirst { out.mkdirs() }
     workingDir = out
     commandLine("uv", "run", script.absolutePath)
+}
+
+val exportModelsWithEtRecord = tasks.register<Exec>("exportModelsWithEtRecord") {
+    group = "build"
+    description = "Generate MobileNetV2 .pte + .etrecord via uv for ExecuTorch Inspector correlation."
+    val out = modelsDir.get().asFile
+    val script = rootProject.file("tools/scripts/export_mobilenet.py")
+    inputs.file(script)
+    outputs.files(
+        out.resolve("mobilenet_v2.pte"),
+        out.resolve("mobilenet_v2.etrecord"),
+        out.resolve("mobilenet_v2_unplanned.pte"),
+        out.resolve("mobilenet_v2.pt"),
+        out.resolve("versions.json"),
+    )
+    doFirst { out.mkdirs() }
+    workingDir = out
+    commandLine("uv", "run", script.absolutePath, "--etrecord")
 }
 
 // MobileNetV2 lowered to the OpenVINO delegate. Separate from exportModels because the OpenVINO
