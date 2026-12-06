@@ -27,4 +27,16 @@ public final class EtTensor {
         this.scalarType = scalarType;
         this.data = data;
     }
+
+    /**
+     * Output constructor used by the JNI bridge: wraps raw output bytes on the Java side rather
+     * than issuing a C++ -> Java {@code ByteBuffer.wrap} upcall per output.
+     *
+     * @param shape tensor dimensions, outermost first
+     * @param scalarType ExecuTorch {@code ScalarType} integer code
+     * @param rawBytes raw output bytes in native order copied out of ExecuTorch's arena
+     */
+    public EtTensor(long[] shape, int scalarType, byte[] rawBytes) {
+        this(shape, scalarType, ByteBuffer.wrap(rawBytes));
+    }
 }

@@ -85,10 +85,10 @@ public class EtSymbolBlock extends AbstractSymbolBlock implements AutoCloseable 
             throw new IllegalArgumentException(
                     "ExecuTorch model expects " + meta.numInputs + " inputs, got " + count);
         }
-        // Struct-of-arrays layout for EtNative.forward: shapes concatenated into one array with an
-        // offset per input, rather than one EtTensor object (and one shape long[]) per input.
-        long[][] shapes = new long[count][];
-        int[] scalarTypes = new int[count];
+        // Struct-of-arrays layout for EtNative.forward: validate dtypes against meta (allowing
+        // meta.inputScalarTypes to be passed directly with no per-call int[] allocation), resolve
+        // direct buffers without DirectByteBuffer.duplicate() churn, and flatten shapes directly
+        // without an intermediate long[][].
         ByteBuffer[] buffers = new ByteBuffer[count];
         int totalDims = 0;
         for (int i = 0; i < count; ++i) {
@@ -99,29 +99,33 @@ public class EtSymbolBlock extends AbstractSymbolBlock implements AutoCloseable 
                         "Input " + i + nameSuffix(i) + " dtype " + et.getDataType()
                                 + " != model's expected ScalarType " + meta.inputScalarTypes[i]);
             }
-            ByteBuffer buf = et.toByteBuffer();
+            ByteBuffer buf = et.rawDirectBuffer();
             if (!buf.isDirect()) {
                 ByteBuffer direct = manager.allocateDirect(buf.remaining());
                 direct.put(buf);
                 direct.rewind();
                 buf = direct;
             }
-            long[] shape = et.getShape().getShape();
-            shapes[i] = shape;
-            scalarTypes[i] = st;
             buffers[i] = buf;
-            totalDims += shape.length;
+            totalDims += et.getShape().dimension();
         }
         long[] flatShapes = new long[totalDims];
         int[] shapeOffsets = new int[count + 1];
         int offset = 0;
         for (int i = 0; i < count; ++i) {
-            System.arraycopy(shapes[i], 0, flatShapes, offset, shapes[i].length);
-            offset += shapes[i].length;
+            long[] shape = inputs.get(i).getShape().getShape();
+            int len = shape.length;
+            if (len == 1) {
+                flatShapes[offset++] = shape[0];
+            } else if (len > 0) {
+                System.arraycopy(shape, 0, flatShapes, offset, len);
+                offset += len;
+            }
             shapeOffsets[i + 1] = offset;
         }
         final long startNanos = System.nanoTime();
-        EtTensor[] out = EtNative.forward(h, flatShapes, shapeOffsets, scalarTypes, buffers);
+        EtTensor[] out =
+                EtNative.forward(h, flatShapes, shapeOffsets, meta.inputScalarTypes, buffers);
         EtModelCounters c = counters;
         if (c != null) {
             c.recordForward(System.nanoTime() - startNanos);

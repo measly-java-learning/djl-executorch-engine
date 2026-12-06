@@ -54,9 +54,6 @@ static jclass g_etOpTimingClass = nullptr;
 static jmethodID g_opTimingCtor = nullptr;
 static jclass g_stringClass = nullptr;
 
-static jclass g_byteBufferClass = nullptr;
-static jmethodID g_byteBufferWrap = nullptr;
-
 static jclass g_runtimeExceptionClass = nullptr;
 static jclass g_illegalArgumentExceptionClass = nullptr;
 
@@ -121,9 +118,9 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     return JNI_ERR;  // class not found -> System.load fails clearly
   }
   // shape/scalarType/data field IDs are no longer cached here: forward() takes a struct-of-arrays
-  // input layout and never reads fields off an input EtTensor. g_ctor remains -- it is still used
-  // to construct each OUTPUT EtTensor.
-  g_ctor = env->GetMethodID(g_etTensorClass, "<init>", "([JILjava/nio/ByteBuffer;)V");
+  // input layout and never reads fields off an input EtTensor. g_ctor binds the byte[] overload so
+  // ByteBuffer.wrap runs on the Java side instead of as a per-output JNI upcall.
+  g_ctor = env->GetMethodID(g_etTensorClass, "<init>", "([JI[B)V");
   if (g_ctor == nullptr) {
     return JNI_ERR;
   }
@@ -146,15 +143,6 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
   }
   g_stringClass = cacheGlobalClass(env, "java/lang/String");
   if (g_stringClass == nullptr) {
-    return JNI_ERR;
-  }
-
-  g_byteBufferClass = cacheGlobalClass(env, "java/nio/ByteBuffer");
-  if (g_byteBufferClass == nullptr) {
-    return JNI_ERR;
-  }
-  g_byteBufferWrap = env->GetStaticMethodID(g_byteBufferClass, "wrap", "([B)Ljava/nio/ByteBuffer;");
-  if (g_byteBufferWrap == nullptr) {
     return JNI_ERR;
   }
 
@@ -406,14 +394,9 @@ static jobjectArray runForwardAndBuildOutputs(JNIEnv* env, EtRuntime* rt,
           return;  // OOM: exception already pending
         }
         env->SetByteArrayRegion(jbytes, 0, nbytes, reinterpret_cast<const jbyte*>(v.data));
-        jobject jbuf = env->CallStaticObjectMethod(g_byteBufferClass, g_byteBufferWrap, jbytes);
-        if (env->ExceptionCheck()) {
-          jout = nullptr;
-          return;  // ByteBuffer.wrap failed; exception pending
-        }
 
         jobject obj = env->NewObject(g_etTensorClass, g_ctor, jshape,
-                                     static_cast<jint>(v.scalarType), jbuf);
+                                     static_cast<jint>(v.scalarType), jbytes);
         if (obj == nullptr) {
           jout = nullptr;
           return;  // OOM: exception already pending
@@ -422,7 +405,6 @@ static jobjectArray runForwardAndBuildOutputs(JNIEnv* env, EtRuntime* rt,
 
         env->DeleteLocalRef(jshape);
         env->DeleteLocalRef(jbytes);
-        env->DeleteLocalRef(jbuf);
         env->DeleteLocalRef(obj);
       }
     });
