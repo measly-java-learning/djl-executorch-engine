@@ -6,6 +6,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace measly::et {
@@ -18,6 +19,14 @@ namespace measly::et {
 struct InputDesc {
   const void* data;
   std::vector<int64_t> shape;
+  int8_t scalarType;  // ExecuTorch ScalarType code
+};
+
+// Non-owning view of a single input tensor. Identical contract to InputDesc, without requiring the
+// caller to heap-allocate a std::vector<int64_t> per input (used by the JNI hot path).
+struct InputView {
+  const void* data;
+  std::span<const int64_t> shape;
   int8_t scalarType;  // ExecuTorch ScalarType code
 };
 
@@ -186,6 +195,21 @@ class EtRuntime {
   size_t stagingBytes() const;
 
   ForwardResult forward(std::span<const InputDesc> inputs);
+
+  // Zero-allocation scoped forward: invokes `callback(userData, outputs)` synchronously with
+  // borrowed OutputViews backed by RuntimeState-owned scratch metadata and ExecuTorch's output
+  // arena. Both the OutputView descriptors and their data pointers are valid ONLY for the duration
+  // of the callback -- callers cannot retain a stale view past return.
+  using OutputCallback = void (*)(void* userData, std::span<const OutputView> outputs);
+  void forwardBorrowed(std::span<const InputView> inputs, OutputCallback callback, void* userData);
+
+  template <typename Fn>
+  void forward(std::span<const InputView> inputs, Fn&& consumeOutputs) {
+    auto trampoline = [](void* ctx, std::span<const OutputView> outputs) {
+      (*static_cast<std::remove_reference_t<Fn>*>(ctx))(outputs);
+    };
+    forwardBorrowed(inputs, trampoline, &consumeOutputs);
+  }
 
   // Finalized ETDump covering every forward since the last call, or empty when not tracing and
   // when no forward has run yet. Each forward appends one "Execute" block; the runtime resets the

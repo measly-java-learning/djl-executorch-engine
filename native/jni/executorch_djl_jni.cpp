@@ -1,6 +1,7 @@
 // Thin JNI shell over measly::et::EtRuntime. Raw JNI, no fbjni. Translation only.
 #include <jni.h>
 
+#include <array>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -12,7 +13,9 @@
 
 using measly::et::EtRuntime;
 using measly::et::InputDesc;
+using measly::et::InputView;
 using measly::et::MethodMeta;
+using measly::et::OutputView;
 
 // jlong is JNI's 64-bit signed integer type on every real JVM; int64_t is the C++ standard's.
 // Several hot-path shape conversions below reinterpret one as the other to avoid a redundant
@@ -365,57 +368,64 @@ Java_org_measly_executorch_jni_EtNative_methodMeta(JNIEnv* env, jclass, jlong ha
                         static_cast<jlong>(meta.plannedArenaBytes), names);
 }
 
-// Shared by forward(): runs rt->forward(inputs) and marshals the result into a fresh EtTensor[].
-// Returns nullptr with a pending exception on any failure.
+// Shared by forward(): runs rt->forward(inputs, ...) and marshals the borrowed outputs into a
+// fresh EtTensor[] inside the synchronous callback scope. Returns nullptr with a pending
+// exception on any failure.
 static jobjectArray runForwardAndBuildOutputs(JNIEnv* env, EtRuntime* rt,
-                                               std::span<const InputDesc> inputs) {
+                                               std::span<const InputView> inputs) {
   try {
-    auto result = rt->forward(inputs);
-    auto outs = result.outputs();
-    jsize nOut = static_cast<jsize>(outs.size());
-    jobjectArray jout = env->NewObjectArray(nOut, g_etTensorClass, nullptr);
-    if (jout == nullptr) {
-      return nullptr;  // OOM: exception already pending
-    }
-
-    for (jsize i = 0; i < nOut; ++i) {
-      const auto& v = outs[i];
-      if (measly::et::exceedsJniByteArrayLimit(v.nbytes)) {
-        throwJava(env, "ExecuTorch output exceeds the 2GB JNI array limit", nullptr);
-        return nullptr;
-      }
-      jsize ndim = static_cast<jsize>(v.shape.size());
-      jlongArray jshape = env->NewLongArray(ndim);
-      if (jshape == nullptr) {
-        return nullptr;  // OOM: exception already pending
-      }
-      // v.shape is int64_t, layout-identical to jlong (see the static_assert near the top of this
-      // file) -- no temporary jlong buffer or per-element conversion loop needed.
-      env->SetLongArrayRegion(jshape, 0, ndim,
-                               reinterpret_cast<const jlong*>(v.shape.data()));
-      jsize nbytes = static_cast<jsize>(v.nbytes);
-      jbyteArray jbytes = env->NewByteArray(nbytes);
-      if (jbytes == nullptr) {
-        return nullptr;  // OOM: exception already pending
-      }
-      env->SetByteArrayRegion(jbytes, 0, nbytes, reinterpret_cast<const jbyte*>(v.data));
-      jobject jbuf = env->CallStaticObjectMethod(g_byteBufferClass, g_byteBufferWrap, jbytes);
-      if (env->ExceptionCheck()) {
-        return nullptr;  // ByteBuffer.wrap failed; exception pending
+    jobjectArray jout = nullptr;
+    rt->forward(inputs, [&](std::span<const OutputView> outs) {
+      jsize nOut = static_cast<jsize>(outs.size());
+      jout = env->NewObjectArray(nOut, g_etTensorClass, nullptr);
+      if (jout == nullptr) {
+        return;  // OOM: exception already pending
       }
 
-      jobject obj = env->NewObject(g_etTensorClass, g_ctor, jshape,
-                                   static_cast<jint>(v.scalarType), jbuf);
-      if (obj == nullptr) {
-        return nullptr;  // OOM: exception already pending
-      }
-      env->SetObjectArrayElement(jout, i, obj);
+      for (jsize i = 0; i < nOut; ++i) {
+        const auto& v = outs[i];
+        if (measly::et::exceedsJniByteArrayLimit(v.nbytes)) {
+          throwJava(env, "ExecuTorch output exceeds the 2GB JNI array limit", nullptr);
+          jout = nullptr;
+          return;
+        }
+        jsize ndim = static_cast<jsize>(v.shape.size());
+        jlongArray jshape = env->NewLongArray(ndim);
+        if (jshape == nullptr) {
+          jout = nullptr;
+          return;  // OOM: exception already pending
+        }
+        // v.shape is int64_t, layout-identical to jlong (see the static_assert near the top of this
+        // file) -- no temporary jlong buffer or per-element conversion loop needed.
+        env->SetLongArrayRegion(jshape, 0, ndim,
+                                 reinterpret_cast<const jlong*>(v.shape.data()));
+        jsize nbytes = static_cast<jsize>(v.nbytes);
+        jbyteArray jbytes = env->NewByteArray(nbytes);
+        if (jbytes == nullptr) {
+          jout = nullptr;
+          return;  // OOM: exception already pending
+        }
+        env->SetByteArrayRegion(jbytes, 0, nbytes, reinterpret_cast<const jbyte*>(v.data));
+        jobject jbuf = env->CallStaticObjectMethod(g_byteBufferClass, g_byteBufferWrap, jbytes);
+        if (env->ExceptionCheck()) {
+          jout = nullptr;
+          return;  // ByteBuffer.wrap failed; exception pending
+        }
 
-      env->DeleteLocalRef(jshape);
-      env->DeleteLocalRef(jbytes);
-      env->DeleteLocalRef(jbuf);
-      env->DeleteLocalRef(obj);
-    }
+        jobject obj = env->NewObject(g_etTensorClass, g_ctor, jshape,
+                                     static_cast<jint>(v.scalarType), jbuf);
+        if (obj == nullptr) {
+          jout = nullptr;
+          return;  // OOM: exception already pending
+        }
+        env->SetObjectArrayElement(jout, i, obj);
+
+        env->DeleteLocalRef(jshape);
+        env->DeleteLocalRef(jbytes);
+        env->DeleteLocalRef(jbuf);
+        env->DeleteLocalRef(obj);
+      }
+    });
     return jout;
   } catch (const std::exception& e) {
     throwJava(env, "ExecuTorch forward() failed", &e);
@@ -424,9 +434,8 @@ static jobjectArray runForwardAndBuildOutputs(JNIEnv* env, EtRuntime* rt,
 }
 
 // Struct-of-arrays input layout: shapes and scalar types are read once each, in full, rather than
-// per-input field-by-field. The only per-input JNI work left is a buffer lookup, which can't be
-// avoided since GetDirectBufferAddress needs to be called once per buffer regardless. See
-// EtNative.forward's javadoc.
+// per-input field-by-field. Stack small-buffer arrays eliminate JNI heap allocations for models
+// up to 64 inputs / 256 total dims; larger models fall back to std::vector.
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_org_measly_executorch_jni_EtNative_forward(JNIEnv* env, jclass, jlong handle,
                                                  jlongArray jFlatShapes,
@@ -440,18 +449,53 @@ Java_org_measly_executorch_jni_EtNative_forward(JNIEnv* env, jclass, jlong handl
   auto* rt = reinterpret_cast<EtRuntime*>(handle);
 
   jsize nIn = env->GetArrayLength(jBuffers);
-
-  // Shapes and scalar types read ONCE, in full: O(1) total array reads instead of per-input
-  // GetObjectField/GetArrayLength/GetLongArrayRegion.
   jsize totalDims = env->GetArrayLength(jFlatShapes);
-  std::vector<jlong> flatShapes(static_cast<size_t>(totalDims));
-  env->GetLongArrayRegion(jFlatShapes, 0, totalDims, flatShapes.data());
-  std::vector<jint> offsets(static_cast<size_t>(nIn) + 1);
-  env->GetIntArrayRegion(jShapeOffsets, 0, nIn + 1, offsets.data());
-  std::vector<jint> scalarTypes(static_cast<size_t>(nIn));
-  env->GetIntArrayRegion(jScalarTypes, 0, nIn, scalarTypes.data());
+  const size_t nInU = static_cast<size_t>(nIn);
+  const size_t totalDimsU = static_cast<size_t>(totalDims);
 
-  std::vector<InputDesc> inputs(nIn);
+  constexpr size_t kStackInputs = 64;
+  constexpr size_t kStackDims = 256;
+
+  std::array<jlong, kStackDims> flatShapesStack;
+  std::vector<jlong> flatShapesHeap;
+  jlong* flatShapes = flatShapesStack.data();
+  if (totalDimsU > kStackDims) {
+    flatShapesHeap.resize(totalDimsU);
+    flatShapes = flatShapesHeap.data();
+  }
+  if (totalDims > 0) {
+    env->GetLongArrayRegion(jFlatShapes, 0, totalDims, flatShapes);
+  }
+
+  std::array<jint, kStackInputs + 1> offsetsStack;
+  std::vector<jint> offsetsHeap;
+  jint* offsets = offsetsStack.data();
+  if (nInU > kStackInputs) {
+    offsetsHeap.resize(nInU + 1);
+    offsets = offsetsHeap.data();
+  }
+  env->GetIntArrayRegion(jShapeOffsets, 0, nIn + 1, offsets);
+
+  std::array<jint, kStackInputs> scalarTypesStack;
+  std::vector<jint> scalarTypesHeap;
+  jint* scalarTypes = scalarTypesStack.data();
+  if (nInU > kStackInputs) {
+    scalarTypesHeap.resize(nInU);
+    scalarTypes = scalarTypesHeap.data();
+  }
+  if (nIn > 0) {
+    env->GetIntArrayRegion(jScalarTypes, 0, nIn, scalarTypes);
+  }
+
+  std::array<InputView, kStackInputs> inputsStack;
+  std::vector<InputView> inputsHeap;
+  InputView* inputs = inputsStack.data();
+  if (nInU > kStackInputs) {
+    inputsHeap.resize(nInU);
+    inputs = inputsHeap.data();
+  }
+
+  const auto* flatShapesI64 = reinterpret_cast<const int64_t*>(flatShapes);
   for (jsize i = 0; i < nIn; ++i) {
     jobject jbuf = env->GetObjectArrayElement(jBuffers, i);
     if (jbuf == nullptr) {
@@ -464,20 +508,19 @@ Java_org_measly_executorch_jni_EtNative_forward(JNIEnv* env, jclass, jlong handl
                                   "] must be a direct ByteBuffer").c_str());
       return nullptr;
     }
-    // jlong and int64_t are layout-identical (see the static_assert near the top of this file):
-    // assign straight out of the already-read flatShapes buffer, no further conversion.
-    const jint start = offsets[static_cast<size_t>(i)];
-    const jint end = offsets[static_cast<size_t>(i) + 1];
-    inputs[i].shape.assign(
-        reinterpret_cast<const int64_t*>(flatShapes.data()) + start,
-        reinterpret_cast<const int64_t*>(flatShapes.data()) + end);
-    inputs[i].scalarType = static_cast<int8_t>(scalarTypes[static_cast<size_t>(i)]);
-    inputs[i].data = addr;
+    const size_t idx = static_cast<size_t>(i);
+    const jint start = offsets[idx];
+    const jint end = offsets[idx + 1];
+    inputs[idx] = InputView{
+        addr,
+        std::span<const int64_t>(flatShapesI64 + start, static_cast<size_t>(end - start)),
+        static_cast<int8_t>(scalarTypes[idx]),
+    };
 
     env->DeleteLocalRef(jbuf);
   }
 
-  return runForwardAndBuildOutputs(env, rt, inputs);
+  return runForwardAndBuildOutputs(env, rt, std::span<const InputView>(inputs, nInU));
 }
 
 // Frees the runtime and its arena. A handle of 0 is safe -- `delete` on a null pointer is a defined
