@@ -1006,3 +1006,33 @@ TEST_CASE("loadMode: unrecognized enum value is rejected with invalid_argument")
       EtRuntime(ADD_PTE_PATH, -1, /*traceEvents=*/false, static_cast<LoadMode>(99)),
       std::invalid_argument);
 }
+
+#ifdef ET_HAVE_QUANTIZED_OPS
+TEST_CASE("quantized_ops_lib: INT8 QDQ model executes quantize/dequantize_per_tensor accurately") {
+  EtRuntime rt(QUANTIZED_ADD_PTE_PATH);
+
+  // 1) Exact multiples of scale=0.25 round-trip without quantization error.
+  std::vector<float> a1 = {1.0f, 2.0f, 3.0f, 4.0f};
+  std::vector<float> b1 = {0.5f, 1.5f, 2.5f, 3.5f};
+  std::vector<InputDesc> in1 = {{a1.data(), {4}, 6}, {b1.data(), {4}, 6}};
+  ForwardResult r1 = rt.forward(in1);
+  REQUIRE(r1.outputs().size() == 1);
+  REQUIRE(r1.outputs()[0].shape == std::vector<int64_t>{4});
+  const float* out1 = static_cast<const float*>(r1.outputs()[0].data);
+  REQUIRE(out1[0] == 1.5f);
+  REQUIRE(out1[1] == 3.5f);
+  REQUIRE(out1[2] == 5.5f);
+  REQUIRE(out1[3] == 7.5f);
+
+  // 2) Non-grid values quantize to the 0.25 step grid (proves QDQ kernels ran, not plain float add).
+  std::vector<float> a2 = {0.1f, 0.4f, -0.3f, 1.1f};
+  std::vector<float> b2 = {0.0f, 0.0f, 0.0f, 0.0f};
+  std::vector<InputDesc> in2 = {{a2.data(), {4}, 6}, {b2.data(), {4}, 6}};
+  ForwardResult r2 = rt.forward(in2);
+  const float* out2 = static_cast<const float*>(r2.outputs()[0].data);
+  REQUIRE(out2[0] == 0.0f);
+  REQUIRE(out2[1] == 0.5f);
+  REQUIRE(out2[2] == -0.25f);
+  REQUIRE(out2[3] == 1.0f);
+}
+#endif
