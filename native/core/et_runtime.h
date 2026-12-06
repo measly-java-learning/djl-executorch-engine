@@ -186,24 +186,40 @@ class EtRuntime {
   // Throws when the linked runtime has no event tracer -- profiling that silently records nothing
   // is worse than a failed load.
   explicit EtRuntime(const std::string& ptePath, int workspaceSharingMode = -1,
-                     bool traceEvents = false, LoadMode loadMode = LoadMode::File);
+                     bool traceEvents = false, LoadMode loadMode = LoadMode::File,
+                     const std::string& methodName = "forward",
+                     bool shareMemoryArenas = false);
   // Rich profiling configuration overload. Validates config invariants before constructing Module
-  // (throws std::invalid_argument on inconsistent config or invalid LoadMode, std::runtime_error
-  // when devtools is unavailable or the file sink cannot be opened).
+  // (throws std::invalid_argument on inconsistent config, invalid LoadMode, or unknown methodName;
+  // std::runtime_error when devtools is unavailable or the file sink cannot be opened).
   EtRuntime(const std::string& ptePath, int workspaceSharingMode,
-            const ProfilingConfig& profiling, LoadMode loadMode = LoadMode::File);
+            const ProfilingConfig& profiling, LoadMode loadMode = LoadMode::File,
+            const std::string& methodName = "forward",
+            bool shareMemoryArenas = false);
   ~EtRuntime();
   EtRuntime(const EtRuntime&) = delete;
   EtRuntime& operator=(const EtRuntime&) = delete;
-  MethodMeta methodMeta() const;
 
-  // Total bytes currently held by this runtime's input staging slots. Returns 0 when every input
-  // is memory-planned (the ExecuTorch export default) -- planned inputs are never staged, so their
-  // slots stay at capacity 0. Cold path: O(numInputs), intended for a monitoring poll, not the
-  // forward path.
+  // Sorted list of all method names declared in the loaded .pte program.
+  std::vector<std::string> methodNames() const;
+  // Name of the default method loaded at construction (slot 0; "forward" unless overridden).
+  const std::string& defaultMethodName() const;
+  // Idempotently loads and validates a named method from the .pte, returning its stable integer
+  // methodId (0 for the default method). Runs the same load-time safety guards (OpenVINO,
+  // alloc_graph_output=False, non-tensor inputs, dtype sizing) as construction.
+  int loadMethod(const std::string& methodName);
+
+  MethodMeta methodMeta() const;
+  MethodMeta methodMeta(int methodId) const;
+
+  // Total bytes currently held by this runtime's input staging slots across all loaded methods.
+  // Returns 0 when every input is memory-planned (the export default) -- planned inputs are never
+  // staged, so their slots stay at capacity 0. Cold path: O(totalInputs), intended for a
+  // monitoring poll, not the forward path.
   size_t stagingBytes() const;
 
   ForwardResult forward(std::span<const InputDesc> inputs);
+  ForwardResult forward(int methodId, std::span<const InputDesc> inputs);
 
   // Zero-allocation scoped forward: invokes `callback(userData, outputs)` synchronously with
   // borrowed OutputViews backed by RuntimeState-owned scratch metadata and ExecuTorch's output
@@ -211,13 +227,20 @@ class EtRuntime {
   // of the callback -- callers cannot retain a stale view past return.
   using OutputCallback = void (*)(void* userData, std::span<const OutputView> outputs);
   void forwardBorrowed(std::span<const InputView> inputs, OutputCallback callback, void* userData);
+  void forwardBorrowed(int methodId, std::span<const InputView> inputs, OutputCallback callback,
+                       void* userData);
 
   template <typename Fn>
   void forward(std::span<const InputView> inputs, Fn&& consumeOutputs) {
+    forward(0, inputs, std::forward<Fn>(consumeOutputs));
+  }
+
+  template <typename Fn>
+  void forward(int methodId, std::span<const InputView> inputs, Fn&& consumeOutputs) {
     auto trampoline = [](void* ctx, std::span<const OutputView> outputs) {
       (*static_cast<std::remove_reference_t<Fn>*>(ctx))(outputs);
     };
-    forwardBorrowed(inputs, trampoline, &consumeOutputs);
+    forwardBorrowed(methodId, inputs, trampoline, &consumeOutputs);
   }
 
   // Finalized ETDump covering every forward since the last call, or empty when not tracing and

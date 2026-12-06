@@ -1036,3 +1036,103 @@ TEST_CASE("quantized_ops_lib: INT8 QDQ model executes quantize/dequantize_per_te
   REQUIRE(out2[3] == 1.0f);
 }
 #endif
+
+TEST_CASE("multi-method: default methodName, methodNames(), loadMethod(), and forward(methodId)") {
+  EtRuntime rt(MULTI_METHOD_PTE_PATH, -1, /*traceEvents=*/false, LoadMode::File, "add_one");
+  REQUIRE(rt.defaultMethodName() == "add_one");
+  REQUIRE(rt.methodNames() == std::vector<std::string>{"add_one", "weighted_sum"});
+  REQUIRE(rt.methodMeta().numInputs == 1);
+
+  std::vector<float> x = {1.0f, 2.0f, 3.0f, 4.0f};
+  std::vector<InputDesc> addIn = {{x.data(), {4}, 6}};
+  ForwardResult addRes = rt.forward(addIn);
+  REQUIRE(addRes.outputs().size() == 1);
+  const float* addOut = static_cast<const float*>(addRes.outputs()[0].data);
+  REQUIRE(addOut[0] == 2.0f);
+  REQUIRE(addOut[1] == 3.0f);
+  REQUIRE(addOut[2] == 4.0f);
+  REQUIRE(addOut[3] == 5.0f);
+
+  // Loading the default method is idempotent and returns slot 0.
+  REQUIRE(rt.loadMethod("add_one") == 0);
+
+  // Load secondary method and verify idempotency + metadata + both forward overloads.
+  const int wsId = rt.loadMethod("weighted_sum");
+  REQUIRE(wsId == 1);
+  REQUIRE(rt.loadMethod("weighted_sum") == 1);
+  REQUIRE(rt.methodMeta(wsId).numInputs == 2);
+
+  std::vector<float> a = {1.5f, -2.0f};
+  std::vector<float> b = {4.0f, 5.0f};
+  std::vector<InputDesc> wsIn = {{a.data(), {2}, 6}, {b.data(), {2}, 6}};
+  ForwardResult wsRes = rt.forward(wsId, wsIn);
+  REQUIRE(wsRes.outputs().size() == 1);
+  const float* wsOut = static_cast<const float*>(wsRes.outputs()[0].data);
+  REQUIRE(wsOut[0] == 15.0f);  // 1.5*2 + 4*3
+  REQUIRE(wsOut[1] == 11.0f);  // -2*2 + 5*3
+
+  // Scoped zero-alloc forwardBorrowed on secondary methodId.
+  const int64_t shape2[1] = {2};
+  InputView wsViews[2] = {
+      {a.data(), std::span<const int64_t>(shape2, 1), 6},
+      {b.data(), std::span<const int64_t>(shape2, 1), 6},
+  };
+  float got0 = 0.0f, got1 = 0.0f;
+  rt.forward(wsId, wsViews, [&](std::span<const OutputView> outs) {
+    REQUIRE(outs.size() == 1);
+    const float* p = static_cast<const float*>(outs[0].data);
+    got0 = p[0];
+    got1 = p[1];
+  });
+  REQUIRE(got0 == 15.0f);
+  REQUIRE(got1 == 11.0f);
+}
+
+TEST_CASE("multi-method: shareMemoryArenas=true executes both methods sequentially cleanly") {
+  EtRuntime rt(MULTI_METHOD_PTE_PATH, -1, /*traceEvents=*/false, LoadMode::File, "add_one",
+               /*shareMemoryArenas=*/true);
+  const int wsId = rt.loadMethod("weighted_sum");
+  REQUIRE(wsId == 1);
+
+  std::vector<float> x = {10.0f, 20.0f, 30.0f, 40.0f};
+  std::vector<float> a = {3.0f, 4.0f};
+  std::vector<float> b = {5.0f, 6.0f};
+  std::vector<InputDesc> addIn = {{x.data(), {4}, 6}};
+  std::vector<InputDesc> wsIn = {{a.data(), {2}, 6}, {b.data(), {2}, 6}};
+
+  for (int iter = 0; iter < 5; ++iter) {
+    ForwardResult rAdd = rt.forward(0, addIn);
+    const float* pAdd = static_cast<const float*>(rAdd.outputs()[0].data);
+    REQUIRE(pAdd[0] == 11.0f);
+    REQUIRE(pAdd[3] == 41.0f);
+
+    ForwardResult rWs = rt.forward(wsId, wsIn);
+    const float* pWs = static_cast<const float*>(rWs.outputs()[0].data);
+    REQUIRE(pWs[0] == 21.0f);  // 3*2 + 5*3
+    REQUIRE(pWs[1] == 26.0f);  // 4*2 + 6*3
+  }
+}
+
+TEST_CASE("multi-method: unknown methodName, invalid methodId, and backend probe without forward") {
+  // Default "forward" does not exist in multi_method.pte -> invalid_argument listing methods.
+  REQUIRE_THROWS_WITH(
+      [] { EtRuntime rt(MULTI_METHOD_PTE_PATH); }(),
+      Catch::Matchers::ContainsSubstring("add_one") &&
+          Catch::Matchers::ContainsSubstring("weighted_sum"));
+
+  EtRuntime rt(MULTI_METHOD_PTE_PATH, -1, false, LoadMode::File, "add_one");
+  REQUIRE_THROWS_WITH(rt.loadMethod("does_not_exist"),
+                      Catch::Matchers::ContainsSubstring("add_one") &&
+                          Catch::Matchers::ContainsSubstring("weighted_sum"));
+  REQUIRE_THROWS_AS(rt.loadMethod(""), std::invalid_argument);
+  REQUIRE_THROWS_AS(rt.methodMeta(99), std::invalid_argument);
+  REQUIRE_THROWS_AS(rt.methodMeta(-1), std::invalid_argument);
+
+  float v = 1.0f;
+  std::vector<InputDesc> in = {{&v, {1}, 6}};
+  REQUIRE_THROWS_AS(rt.forward(99, in), std::invalid_argument);
+
+  // pteUsesBackend inspects all declared methods even when "forward" is absent.
+  REQUIRE(measly::et::pteUsesBackend(MULTI_METHOD_PTE_PATH, "XnnpackBackend"));
+  REQUIRE_FALSE(measly::et::pteUsesBackend(MULTI_METHOD_PTE_PATH, "OpenvinoBackend"));
+}

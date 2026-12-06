@@ -1,6 +1,10 @@
 package org.measly.executorch.engine;
 
 import java.nio.ByteBuffer;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import ai.djl.ndarray.NDList;
 import ai.djl.ndarray.NDManager;
 import ai.djl.ndarray.types.DataType;
@@ -47,19 +51,46 @@ public class EtSymbolBlock extends AbstractSymbolBlock implements AutoCloseable 
     private volatile long handle;
     private EtNDManager manager;
     private final EtMethodMeta meta;
-    // Serializes the stats cold path against close(): toStats() reads the native handle and
-    // queries staging bytes, close() destroys the handle, and a destroy between the read and the
-    // JNI call would be a use-after-free. The lock is taken only by close(), toStats(), and etDump(), never
-    // by forwardInternal — the hot path stays lock-free.
+    private final String defaultMethodName;
+    private final Set<String> availableMethodNames;
+    private final ConcurrentHashMap<String, MethodSlot> loadedMethods = new ConcurrentHashMap<>();
+    // Serializes the stats/method-load cold path against close(): toStats() reads the native
+    // handle and queries staging bytes, loadMethodSlot() loads a secondary method, close()
+    // destroys the handle, and a destroy between the read and the JNI call would be a
+    // use-after-free. The lock is taken only by close(), toStats(), etDump(), and first-time
+    // secondary method loads — never by forwardInternal, so the hot path stays lock-free.
     private final Object statsLock = new Object();
     // Attached by EtModel.load right after construction. Null only in the narrow window before
     // that, and in tests that build a block directly.
     private volatile EtModelCounters counters;
 
-    EtSymbolBlock(long handle, EtNDManager manager, EtMethodMeta meta) {
+    private static final class MethodSlot {
+        final int id;
+        final EtMethodMeta meta;
+
+        MethodSlot(int id, EtMethodMeta meta) {
+            this.id = id;
+            this.meta = meta;
+        }
+    }
+
+    EtSymbolBlock(
+            long handle,
+            EtNDManager manager,
+            EtMethodMeta meta,
+            String defaultMethodName,
+            Set<String> availableMethodNames) {
         this.handle = handle;
         this.manager = manager;
         this.meta = java.util.Objects.requireNonNull(meta, "meta");
+        this.defaultMethodName =
+                java.util.Objects.requireNonNull(defaultMethodName, "defaultMethodName");
+        this.availableMethodNames =
+                Collections.unmodifiableSet(
+                        new LinkedHashSet<>(
+                                java.util.Objects.requireNonNull(
+                                        availableMethodNames, "availableMethodNames")));
+        this.loadedMethods.put(this.defaultMethodName, new MethodSlot(0, this.meta));
     }
 
     @Override
@@ -68,6 +99,61 @@ public class EtSymbolBlock extends AbstractSymbolBlock implements AutoCloseable 
             NDList inputs,
             boolean training,
             PairList<String, Object> params) {
+        return forwardSlot(0, meta, inputs);
+    }
+
+    /** Executes a named method on this model, lazily loading it on first invocation. */
+    NDList forward(String methodName, NDList inputs) {
+        if (methodName == null || methodName.trim().isEmpty()) {
+            throw new IllegalArgumentException("methodName must not be null or empty");
+        }
+        if (defaultMethodName.equals(methodName)) {
+            return forwardSlot(0, meta, inputs);
+        }
+        MethodSlot slot = loadedMethods.get(methodName);
+        if (slot == null) {
+            slot = loadMethodSlot(methodName);
+        }
+        return forwardSlot(slot.id, slot.meta, inputs);
+    }
+
+    /** Eagerly loads and caches a named method (idempotent). */
+    void loadMethod(String methodName) {
+        if (methodName == null || methodName.trim().isEmpty()) {
+            throw new IllegalArgumentException("methodName must not be null or empty");
+        }
+        loadMethodSlot(methodName);
+    }
+
+    String defaultMethodName() {
+        return defaultMethodName;
+    }
+
+    Set<String> methodNames() {
+        return availableMethodNames;
+    }
+
+    private MethodSlot loadMethodSlot(String methodName) {
+        synchronized (statsLock) {
+            final long h = handle;
+            if (h == 0) {
+                throw new IllegalStateException(
+                        "loadMethod() called on a closed ExecuTorch model; the native module has"
+                                + " been released.");
+            }
+            MethodSlot existing = loadedMethods.get(methodName);
+            if (existing != null) {
+                return existing;
+            }
+            int id = EtNative.loadMethod(h, methodName);
+            EtMethodMeta slotMeta = EtNative.methodMetaForId(h, id);
+            MethodSlot created = new MethodSlot(id, slotMeta);
+            loadedMethods.put(methodName, created);
+            return created;
+        }
+    }
+
+    private NDList forwardSlot(int methodId, EtMethodMeta slotMeta, NDList inputs) {
         // Read the handle once, before any marshalling: a zero handle means close() already
         // destroyed the native module, and passing it on is a null dereference inside native code,
         // i.e. a JVM crash rather than an exception. The field is volatile, so no lock is needed
@@ -81,23 +167,24 @@ public class EtSymbolBlock extends AbstractSymbolBlock implements AutoCloseable 
                             + " model that is still in use.");
         }
         final int count = inputs.size();
-        if (count != meta.numInputs) {
+        if (count != slotMeta.numInputs) {
             throw new IllegalArgumentException(
-                    "ExecuTorch model expects " + meta.numInputs + " inputs, got " + count);
+                    "ExecuTorch model expects " + slotMeta.numInputs + " inputs, got " + count);
         }
-        // Struct-of-arrays layout for EtNative.forward: validate dtypes against meta (allowing
-        // meta.inputScalarTypes to be passed directly with no per-call int[] allocation), resolve
-        // direct buffers without DirectByteBuffer.duplicate() churn, and flatten shapes directly
-        // without an intermediate long[][].
+        // Struct-of-arrays layout for EtNative.forward: validate dtypes against slotMeta (allowing
+        // slotMeta.inputScalarTypes to be passed directly with no per-call int[] allocation),
+        // resolve direct buffers without DirectByteBuffer.duplicate() churn, and flatten shapes
+        // directly without an intermediate long[][].
         ByteBuffer[] buffers = new ByteBuffer[count];
         int totalDims = 0;
         for (int i = 0; i < count; ++i) {
             EtNDArray et = manager.from(inputs.get(i));
             int st = EtDataTypes.toScalarType(et.getDataType());
-            if (st != meta.inputScalarTypes[i]) {
+            if (st != slotMeta.inputScalarTypes[i]) {
                 throw new IllegalArgumentException(
-                        "Input " + i + nameSuffix(i) + " dtype " + et.getDataType()
-                                + " != model's expected ScalarType " + meta.inputScalarTypes[i]);
+                        "Input " + i + nameSuffix(slotMeta, i) + " dtype " + et.getDataType()
+                                + " != model's expected ScalarType "
+                                + slotMeta.inputScalarTypes[i]);
             }
             ByteBuffer buf = et.rawDirectBuffer();
             if (!buf.isDirect()) {
@@ -125,7 +212,16 @@ public class EtSymbolBlock extends AbstractSymbolBlock implements AutoCloseable 
         }
         final long startNanos = System.nanoTime();
         EtTensor[] out =
-                EtNative.forward(h, flatShapes, shapeOffsets, meta.inputScalarTypes, buffers);
+                (methodId == 0)
+                        ? EtNative.forward(
+                                h, flatShapes, shapeOffsets, slotMeta.inputScalarTypes, buffers)
+                        : EtNative.forwardMethod(
+                                h,
+                                methodId,
+                                flatShapes,
+                                shapeOffsets,
+                                slotMeta.inputScalarTypes,
+                                buffers);
         EtModelCounters c = counters;
         if (c != null) {
             c.recordForward(System.nanoTime() - startNanos);
@@ -147,12 +243,12 @@ public class EtSymbolBlock extends AbstractSymbolBlock implements AutoCloseable 
      * whose export flattening order does not match {@code NDList} order) readable in an error
      * message instead of requiring a native debugging session to notice.
      */
-    private String nameSuffix(int i) {
-        if (meta.inputNames == null || i >= meta.inputNames.length
-                || meta.inputNames[i] == null || meta.inputNames[i].isEmpty()) {
+    private static String nameSuffix(EtMethodMeta slotMeta, int i) {
+        if (slotMeta.inputNames == null || i >= slotMeta.inputNames.length
+                || slotMeta.inputNames[i] == null || slotMeta.inputNames[i].isEmpty()) {
             return "";
         }
-        return " (name '" + meta.inputNames[i] + "')";
+        return " (name '" + slotMeta.inputNames[i] + "')";
     }
 
     @Override

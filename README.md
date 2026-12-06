@@ -249,6 +249,40 @@ Criteria.builder()
 > *option* fails the model load; an unrecognised *property* logs a warning and falls back to
 > `file`.
 
+### Multi-method models (`methodName` and `shareMemoryArenas`)
+
+A single `.pte` exported with multiple entry points (for example, `encode` and `decode`, or
+`prefill` and `decode`) can be loaded once — sharing weights across methods — and invoked by name:
+
+```java
+Criteria<NDList, NDList> criteria = Criteria.builder()
+        .setTypes(NDList.class, NDList.class)
+        .optEngine("ExecuTorch")
+        .optModelPath(Path.of("multi_method.pte"))
+        .optOption(EtEngine.METHOD_NAME_OPTION, "encode")            // default for Predictor.predict()
+        .optOption(EtEngine.SHARE_MEMORY_ARENAS_OPTION, "true")      // share activation/mutable arenas
+        .optTranslator(new NoopTranslator())
+        .build();
+
+try (ZooModel<NDList, NDList> zooModel = criteria.loadModel();
+        Predictor<NDList, NDList> predictor = zooModel.newPredictor()) {
+    EtModel model = (EtModel) zooModel.getWrappedModel();
+    model.loadMethod("decode"); // optional eager load at startup (lazy on first forward otherwise)
+
+    NDList encoded = predictor.predict(encodeInputs);         // runs "encode"
+    NDList decoded = model.forward("decode", decodeInputs);   // runs "decode" on the same Module
+}
+```
+
+- `methodName` *(default `"forward"`)* — selects the method loaded into the model's DJL `Block`
+  (and therefore executed by `Predictor.predict()`). Calling `model.methodNames()` lists all
+  methods declared in the `.pte`; `model.loadMethod(name)` eagerly loads and validates another
+  method; `model.forward(name, inputs)` executes it (loading lazily on first call if needed).
+- `shareMemoryArenas` *(default `"false"`)* — passes `share_memory_arenas=true` to ExecuTorch's
+  `Module`, sharing planned activation and mutable buffer arenas (sized to the maximum across
+  methods) instead of allocating separate arenas per method. Safe under this engine's
+  single-threaded `EtModel` contract (never run two methods on the same `EtModel` concurrently).
+
 ### Allocator (`LD_PRELOAD`)
 
 Not an engine option — a JVM launch-time choice, since the engine is a shared library loaded into

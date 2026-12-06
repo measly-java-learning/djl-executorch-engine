@@ -498,6 +498,7 @@ if(ET_BUILD_QA)
     ADD_PTE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/spike/add.pte"
     ADD_UNPLANNED_PTE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/spike/add_unplanned.pte"
     QUANTIZED_ADD_PTE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/spike/quantized_add.pte"
+    MULTI_METHOD_PTE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/spike/multi_method.pte"
     PRIM_INPUT_PTE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/spike/prim_input.pte"
     CONV_PTE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/spike/conv.pte"
     LIN129_PTE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/spike/lin129.pte"

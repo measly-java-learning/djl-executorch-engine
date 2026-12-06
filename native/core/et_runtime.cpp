@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <climits>
 #include <optional>
+#include <unordered_map>
 #include <executorch/runtime/core/exec_aten/util/dim_order_util.h>
 
 #include "dtype_size.h"
@@ -226,10 +227,15 @@ struct InputSlot {
 };
 
 struct MethodSlot {
-  // Non-owning pointer into RuntimeState::module's loaded "forward" Method, cached once at load so
+  std::string name;
+  // Non-owning pointer into RuntimeState::module's loaded Method, cached once at load so
   // forward() never pays Module::execute()'s unordered_map<std::string, MethodHolder> lookup or
   // per-call std::vector<EValue> output copy.
   executorch::runtime::Method* method = nullptr;
+  MethodMeta meta;
+  // Per-input grow-only staging slots for unplanned inputs (owned by MethodSlot, destroyed AFTER
+  // RuntimeState::module).
+  std::vector<std::unique_ptr<StagingSlot>> staging;
   // Pre-allocated input slots (one per declared model input), replacing per-call from_blob()
   // TensorPtr heap allocations and shared_ptr refcount churn.
   std::vector<InputSlot> inputSlots;
@@ -250,11 +256,13 @@ struct RuntimeState {
   std::unique_ptr<DelegateOutputFilter> delegateFilter;
 #endif
   // Declared BEFORE `module` so ~Module() / ~Method() always completes before any engine-owned
-  // staging buffer or method scratch storage is freed.
-  std::vector<std::unique_ptr<StagingSlot>> staging;
-  MethodSlot forwardSlot;
+  // staging buffer or method scratch storage is freed. Stored via unique_ptr so appending new
+  // methods in loadMethod() never invalidates existing MethodSlot* pointers (including slot 0).
+  std::vector<std::unique_ptr<MethodSlot>> methodSlots;
+  std::unordered_map<std::string, int> methodSlotByName;
+  std::string ptePath;
+  std::vector<std::string> allMethodNames;
   Module module;
-  MethodMeta meta;
 #ifdef ET_HAVE_DEVTOOLS
   // Non-owning: the Module owns the tracer, because its constructor takes the unique_ptr. Null
   // when this runtime is not tracing.
@@ -264,12 +272,16 @@ struct RuntimeState {
   // finalizing an already-finalized builder.
   bool dumpFinalized = false;
   // True once a forward has completed. Until then etDump() is empty even when tracing: the only
-  // data the tracer holds is the block load_forward() records, which is not a forward's trace.
+  // data the tracer holds is the block load_method() records, which is not a forward's trace.
   bool everForwarded = false;
   std::vector<uint8_t> lastDump;
 
 #ifdef ET_HAVE_DEVTOOLS
-  RuntimeState(const std::string& path, const ProfilingConfig& config, Module::LoadMode loadMode)
+  RuntimeState(
+      const std::string& path,
+      const ProfilingConfig& config,
+      Module::LoadMode loadMode,
+      bool shareMemoryArenas)
       : etdumpStaticBuffer(config.enabled ? config.etdumpBufferBytes : 0),
         debugMemoryBuffer(
             (config.enabled && config.dataSink == DataSinkMode::MemoryBuffer)
@@ -278,6 +290,7 @@ struct RuntimeState {
         bufferDataSink(makeBufferSink(config, debugMemoryBuffer)),
         fileDataSink(makeFileSink(config)),
         delegateFilter(makeDelegateFilter(config)),
+        ptePath(path),
         module(
             path,
             loadMode,
@@ -286,10 +299,17 @@ struct RuntimeState {
                 etdumpStaticBuffer,
                 bufferDataSink.get(),
                 fileDataSink.get(),
-                delegateFilter.get())) {}
+                delegateFilter.get()),
+            nullptr,
+            nullptr,
+            shareMemoryArenas) {}
 #else
-  RuntimeState(const std::string& path, const ProfilingConfig&, Module::LoadMode loadMode)
-      : module(path, loadMode, nullptr) {}
+  RuntimeState(
+      const std::string& path,
+      const ProfilingConfig&,
+      Module::LoadMode loadMode,
+      bool shareMemoryArenas)
+      : ptePath(path), module(path, loadMode, nullptr, nullptr, nullptr, shareMemoryArenas) {}
 #endif
 };
 
@@ -303,12 +323,12 @@ namespace {
 // reset guard. Guards the XNNPACK pthreadpool_t capture, so it must outlive all runtimes.
 std::atomic<bool> g_etRuntimeConstructed{false};
 
-// Builds the MethodMeta snapshot for the "forward" method. Same throws / -1 / 0 conventions as the
-// old EtRuntime::methodMeta() body: a non-tensor input keeps -1 / empty shape / 0.
-MethodMeta buildMethodMeta(Module& module) {
-  auto meta = module.method_meta("forward");
+// Builds the MethodMeta snapshot for `methodName`. Same throws / -1 / 0 conventions as before:
+// a non-tensor input keeps -1 / empty shape / 0.
+MethodMeta buildMethodMeta(Module& module, const std::string& methodName) {
+  auto meta = module.method_meta(methodName);
   if (!meta.ok()) {
-    throw std::runtime_error("EtRuntime: method_meta(\"forward\") failed");
+    throw std::runtime_error("EtRuntime: method_meta(\"" + methodName + "\") failed");
   }
   const int n = static_cast<int>(meta->num_inputs());
   MethodMeta out;
@@ -356,91 +376,38 @@ bool isBackendAvailable(const char* name) {
   return false;
 }
 
-}  // namespace
+std::string formatAvailableMethods(const std::vector<std::string>& names) {
+  std::string out = "[";
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (i > 0) out += ", ";
+    out += names[i];
+  }
+  out += "]";
+  return out;
+}
 
-EtRuntime::EtRuntime(
-    const std::string& ptePath, int workspaceSharingMode, bool traceEvents, LoadMode loadMode)
-    : EtRuntime(
-          ptePath,
-          workspaceSharingMode,
-          [&] {
-            ProfilingConfig cfg;
-            cfg.enabled = traceEvents;
-            return cfg;
-          }(),
-          loadMode) {}
+// Loads and validates one named method into `state`, returning its stable integer methodId.
+// Idempotent: if already loaded, returns the existing id. Strong exception safety: if any check
+// or load fails, `state.methodSlots` and `state.methodSlotByName` remain unchanged.
+int loadMethodSlot(RuntimeState& state, const std::string& methodName) {
+  if (methodName.empty()) {
+    throw std::invalid_argument("EtRuntime: methodName must not be empty");
+  }
+  auto existing = state.methodSlotByName.find(methodName);
+  if (existing != state.methodSlotByName.end()) {
+    return existing->second;
+  }
+  if (!std::binary_search(state.allMethodNames.begin(), state.allMethodNames.end(), methodName)) {
+    throw std::invalid_argument(
+        "EtRuntime: method '" + methodName + "' not found in " + state.ptePath +
+        "; available methods: " + formatAvailableMethods(state.allMethodNames));
+  }
 
-EtRuntime::EtRuntime(
-    const std::string& ptePath,
-    int workspaceSharingMode,
-    const ProfilingConfig& profiling,
-    LoadMode loadMode)
-    : state_([&] {
-        const auto etLoadMode = toEtLoadMode(loadMode);
-        validateProfilingConfig(profiling);
-        return std::make_unique<RuntimeState>(ptePath, profiling, etLoadMode);
-      }()) {
-#ifdef ET_HAVE_DEVTOOLS
-  if (profiling.enabled) {
-    state_->tracer = static_cast<EtProfilingTracer*>(state_->module.event_tracer());
-  }
-#endif
-  // Set even when this ctor later throws: the pool is captured by XNNPACK at runtime creation,
-  // so "has ever been constructed" is the safe boundary for the intra-op reset guard.
-  g_etRuntimeConstructed.store(true);
-  // Force-load now so a bad path/file throws at construction (the "load throws" contract).
-  //
-  // The options map and its BackendOptions storage are stack-local, which the non-owning-span
-  // caveat on LoadBackendOptionsMap would normally forbid. It is correct here because
-  // Module::load deep-copies into Module-owned storage before returning, and the load_forward()
-  // call below in this constructor consumes that copy -- see the doc comment on
-  // Module::load(const LoadBackendOptionsMap&, Verification).
-  executorch::runtime::Error loadErr;
-  if (workspaceSharingMode >= 0) {
-    BackendOptions<1> xnnOpts;
-    // Key from backends/xnnpack/runtime/XNNPACKBackend.h (workspace_sharing_mode_option_key).
-    if (xnnOpts.set_option("workspace_sharing_mode", workspaceSharingMode) !=
-        executorch::runtime::Error::Ok) {
-      throw std::runtime_error(
-          "EtRuntime: failed to set workspace_sharing_mode option (mode=" +
-          std::to_string(workspaceSharingMode) + ")");
-    }
-    LoadBackendOptionsMap optionsMap;
-    // Backend id from the same header (xnnpack_backend_key). Spelled EXACTLY "XnnpackBackend": the
-    // id match happens during delegate init, which Method::load drives (surfacing through
-    // BackendInitContext::get_runtime_spec inside XnnpackBackendOptions::resolve_sharing_mode), and
-    // a mismatch there is a SILENT no-op, not an error.
-    if (optionsMap.set_options("XnnpackBackend", xnnOpts.view()) !=
-        executorch::runtime::Error::Ok) {
-      throw std::runtime_error(
-          "EtRuntime: failed to register XnnpackBackend options in LoadBackendOptionsMap");
-    }
-    loadErr = state_->module.load(optionsMap);
-  } else {
-    loadErr = state_->module.load();
-  }
-  if (loadErr != executorch::runtime::Error::Ok) {
-    throw std::runtime_error("EtRuntime: failed to load .pte: " + ptePath);
-  }
-  // Force the "forward" Method to load too. Module::load() and Module::method_meta() are both
-  // PROGRAM-level: method_meta() calls load() and then program_->method_meta(), never load_method.
-  // Delegate init -- the only place XnnpackBackendOptions::resolve_sharing_mode runs -- happens in
-  // load_method, which is otherwise triggered lazily by the first forward(). Without this call the
-  // runtime spec above would sit unused until first inference, so an invalid mode would surface at
-  // predict() rather than at load, breaking this codebase's "load throws" contract.
-  //
-  // Side effect, intended: the XNNPACK subgraph compile now happens at construction instead of on
-  // the first forward(). In the timing harness that shifts cost from cold_ms into load_ms; warmup
-  // is discarded there, so steady-state numbers are unaffected.
-  // Refuse an OpenVINO-delegated model that cannot possibly succeed, BEFORE load_forward() -- which
-  // is delegate init. This matters more than a typical precondition check: OpenvinoBackend resolves
-  // the OpenVINO C API with dlopen under std::call_once and never retries, so a failure that
-  // reaches it leaves the whole process broken until restart. Raising here keeps the failure an
-  // ordinary exception and the process usable.
-  //
-  // Duplicated by the Java layer deliberately: EtNative is public and bypasses EtModel, and our own
-  // tests call it directly.
-  auto etMeta = state_->module.method_meta("forward");
+  // Refuse an OpenVINO-delegated method that cannot possibly succeed, BEFORE load_method() --
+  // which is delegate init. OpenvinoBackend resolves the OpenVINO C API with dlopen under
+  // std::call_once and never retries, so a failure that reaches it leaves the whole process broken
+  // until restart.
+  auto etMeta = state.module.method_meta(methodName);
   const bool etMetaOk = etMeta.ok();
   const bool usesOpenvino = etMetaOk && etMeta->uses_backend("OpenvinoBackend");
   const bool usesXnnpack = etMetaOk && etMeta->uses_backend("XnnpackBackend");
@@ -454,46 +421,20 @@ EtRuntime::EtRuntime(
     const char* lib = std::getenv("OPENVINO_LIB_PATH");
     if (lib == nullptr || *lib == '\0') {
       throw std::runtime_error(
-          // Deliberately does NOT name a per-platform artifact. This layer knows neither the
-          // platform nor whether an OpenVINO bundle is published for it, and the delegate ships on
-          // platforms that have no bundle -- so naming one here told aarch64 users to fetch
-          // something that does not exist. EtModel's Java path knows both and says more.
           "This .pte uses the OpenvinoBackend delegate, but OPENVINO_LIB_PATH is not set. "
           "Set it to the FULL PATH OF THE LIBRARY FILE (not a directory) before the first "
           "inference, or load through EtModel, which resolves a bundled runtime when one is "
           "available for this platform.");
     }
     struct stat st {};
-    // S_ISREG is a POSIX macro MSVC does not provide; S_IFMT/S_IFREG exist on both, and the
-    // expansion is identical, so this form keeps the Windows shim compiling.
     if (stat(lib, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG) {
       throw std::runtime_error(
           std::string("OPENVINO_LIB_PATH does not name a readable file: '") + lib +
           "'. It must be the full path to the library FILE, not the directory containing it.");
     }
   }
-  // Refuse a delegated model exported with alloc_graph_output=False, BEFORE load_forward() --
-  // which is delegate init. See "Root cause: alloc_graph_output=False" in
-  // docs/superpowers/plans/2026-08-26-unplanned-sigsegv-root-cause.md (branch
-  // investigate/unplanned-sigsegv-root-cause) for the reproduction and crash signature.
-  //
-  // The two delegates fail this combination differently, which is why the guard is one check with
-  // a backend-specific message rather than one shared string:
-  //   - XnnpackBackend: a reliable AddressSanitizer SEGV (a write to a near-null address deep
-  //     inside a fused XNNPACK kernel, e.g. xnn_f32_vgelu_ukernel__*), independent of
-  //     alloc_graph_input. Process-fatal -- this branch is the difference between a crash and an
-  //     exception.
-  //   - OpenvinoBackend: does NOT crash. It fails cleanly at forward() with
-  //     "CALL_DELEGATE execute failed at instruction 0: 0x1", caught as an ordinary
-  //     std::runtime_error -- confirmed locally against native/spike/
-  //     export_openvino_planned_in_unplanned_out.py (planned input, alloc_graph_output=False
-  //     alone). Not a safety issue the way XNNPACK's is, but it breaks this codebase's "load
-  //     throws" contract: without this branch the failure surfaces at the first forward() instead
-  //     of at construction, with an opaque delegate-internal message.
-  //
-  // Mirrors the OpenVINO-availability guard above: catch a load that cannot possibly succeed as
-  // an ordinary exception here, rather than as a process-fatal crash (XNNPACK) or a late, opaque
-  // one (OpenVINO) further down the call chain.
+  // Refuse a delegated method exported with alloc_graph_output=False BEFORE load_method() --
+  // XNNPACK SIGSEGVs inside a fused kernel and OpenVINO fails opaquely at execute().
   if (usesXnnpack || usesOpenvino) {
     for (size_t i = 0; i < etMeta->num_outputs(); ++i) {
       auto outputInfo = etMeta->output_tensor_meta(i);
@@ -513,68 +454,162 @@ EtRuntime::EtRuntime(
       }
     }
   }
-  if (state_->module.load_forward() != executorch::runtime::Error::Ok) {
-    throw std::runtime_error("EtRuntime: failed to load \"forward\" from .pte: " + ptePath);
+
+  if (state.module.load_method(methodName) != executorch::runtime::Error::Ok) {
+    throw std::runtime_error(
+        "EtRuntime: failed to load \"" + methodName + "\" from .pte: " + state.ptePath);
   }
-  auto loadedMethod = state_->module.method("forward");
+  auto loadedMethod = state.module.method(methodName);
   if (!loadedMethod.ok() || *loadedMethod == nullptr) {
-    throw std::runtime_error("EtRuntime: failed to resolve \"forward\" Method from .pte: " +
-                             ptePath);
+    throw std::runtime_error(
+        "EtRuntime: failed to resolve \"" + methodName + "\" Method from .pte: " + state.ptePath);
   }
-  state_->forwardSlot.method = *loadedMethod;
-  state_->forwardSlot.outputViews.resize(state_->forwardSlot.method->outputs_size());
-  state_->meta = buildMethodMeta(state_->module);
-  state_->forwardSlot.inputSlots.resize(static_cast<size_t>(state_->meta.numInputs));
 
-  // This engine builds a tensor for every input (forward() has only from_blob), so a method with a
-  // non-tensor input -- a prim int/double/bool, or None -- cannot be driven correctly through it:
-  // InputDesc has no way to express the traced prim value that Method::set_input demands. Reject at
-  // load rather than at first inference, where it surfaced as a garbage from_blob over ScalarType
-  // -1 followed by an opaque tag-mismatch from ExecuTorch.
-  //
-  // Rejecting here is also what makes inputMemoryPlanned unambiguous downstream. The flag is 0 both
-  // for a genuinely borrowed input and for a non-tensor one (no TensorInfo exists, so nothing sets
-  // it), and forward() branches on it to decide whether to stage. With this check the second case
-  // cannot occur, so "planned == 0" means "borrowed tensor" everywhere below.
-  for (int i = 0; i < state_->meta.numInputs; ++i) {
-    if (state_->meta.inputScalarTypes[i] < 0) {
+  auto slot = std::make_unique<MethodSlot>();
+  slot->name = methodName;
+  slot->method = *loadedMethod;
+  slot->outputViews.resize(slot->method->outputs_size());
+  slot->meta = buildMethodMeta(state.module, methodName);
+  slot->inputSlots.resize(static_cast<size_t>(slot->meta.numInputs));
+
+  for (int i = 0; i < slot->meta.numInputs; ++i) {
+    if (slot->meta.inputScalarTypes[i] < 0) {
       throw std::invalid_argument(
-          "EtRuntime: input " + std::to_string(i) + " of \"forward\" is not a tensor; this engine "
-          "supports only methods whose inputs are all tensors: " + ptePath);
+          "EtRuntime: input " + std::to_string(i) + " of \"" + methodName +
+          "\" is not a tensor; this engine supports only methods whose inputs are all tensors: " +
+          state.ptePath);
     }
-    // Same reasoning one step further: a dtype we cannot size is a dtype we cannot stage, and
-    // dtypeSize() is what turns a shape into a memcpy length. Rejecting here is what lets every
-    // later use of dtypeSize() assume a nonzero result. This matches EtDataTypes on the Java side,
-    // which already refuses these codes in both directions.
-    if (dtypeSize(state_->meta.inputScalarTypes[i]) == 0) {
+    if (dtypeSize(slot->meta.inputScalarTypes[i]) == 0) {
       throw std::invalid_argument(
-          "EtRuntime: input " + std::to_string(i) + " of \"forward\" has unsupported ScalarType " +
-          std::to_string(static_cast<int>(state_->meta.inputScalarTypes[i])) + ": " + ptePath);
+          "EtRuntime: input " + std::to_string(i) + " of \"" + methodName +
+          "\" has unsupported ScalarType " +
+          std::to_string(static_cast<int>(slot->meta.inputScalarTypes[i])) + ": " + state.ptePath);
     }
   }
 
-  // One slot per input position; resize() would default-construct null unique_ptrs, so create each
-  // slot explicitly. Slots for staged inputs are sized *here*, from the bound the .pte declares —
-  // TensorInfo::nbytes() is available at load for planned and unplanned inputs alike, so "grow-only"
-  // degenerates to "allocate once". Planned slots stay at capacity 0 (never staged, never
-  // allocated). Every input is a tensor by the check above, so every unplanned slot has a bound.
-  state_->staging.reserve(static_cast<size_t>(state_->meta.numInputs));
-  for (int i = 0; i < state_->meta.numInputs; ++i) {
-    state_->staging.push_back(std::make_unique<StagingSlot>());
-    if (state_->meta.inputMemoryPlanned[i] == 0) {
-      state_->staging.back()->ensure(state_->meta.inputNbytes[i] + kStagingPadding);
+  slot->staging.reserve(static_cast<size_t>(slot->meta.numInputs));
+  for (int i = 0; i < slot->meta.numInputs; ++i) {
+    slot->staging.push_back(std::make_unique<StagingSlot>());
+    if (slot->meta.inputMemoryPlanned[i] == 0) {
+      slot->staging.back()->ensure(slot->meta.inputNbytes[i] + kStagingPadding);
     }
   }
+
+  const int id = static_cast<int>(state.methodSlots.size());
+  state.methodSlots.push_back(std::move(slot));
+  state.methodSlotByName.emplace(methodName, id);
+  return id;
+}
+
+MethodSlot& resolveSlot(RuntimeState& state, int methodId) {
+  if (methodId < 0 || static_cast<size_t>(methodId) >= state.methodSlots.size()) {
+    throw std::invalid_argument(
+        "EtRuntime: invalid methodId " + std::to_string(methodId) + " (loaded methods: " +
+        std::to_string(state.methodSlots.size()) + ")");
+  }
+  return *state.methodSlots[static_cast<size_t>(methodId)];
+}
+
+}  // namespace
+
+EtRuntime::EtRuntime(
+    const std::string& ptePath,
+    int workspaceSharingMode,
+    bool traceEvents,
+    LoadMode loadMode,
+    const std::string& methodName,
+    bool shareMemoryArenas)
+    : EtRuntime(
+          ptePath,
+          workspaceSharingMode,
+          [&] {
+            ProfilingConfig cfg;
+            cfg.enabled = traceEvents;
+            return cfg;
+          }(),
+          loadMode,
+          methodName,
+          shareMemoryArenas) {}
+
+EtRuntime::EtRuntime(
+    const std::string& ptePath,
+    int workspaceSharingMode,
+    const ProfilingConfig& profiling,
+    LoadMode loadMode,
+    const std::string& methodName,
+    bool shareMemoryArenas)
+    : state_([&] {
+        const auto etLoadMode = toEtLoadMode(loadMode);
+        validateProfilingConfig(profiling);
+        if (methodName.empty()) {
+          throw std::invalid_argument("EtRuntime: methodName must not be empty");
+        }
+        return std::make_unique<RuntimeState>(ptePath, profiling, etLoadMode, shareMemoryArenas);
+      }()) {
+#ifdef ET_HAVE_DEVTOOLS
+  if (profiling.enabled) {
+    state_->tracer = static_cast<EtProfilingTracer*>(state_->module.event_tracer());
+  }
+#endif
+  g_etRuntimeConstructed.store(true);
+
+  executorch::runtime::Error loadErr;
+  if (workspaceSharingMode >= 0) {
+    BackendOptions<1> xnnOpts;
+    if (xnnOpts.set_option("workspace_sharing_mode", workspaceSharingMode) !=
+        executorch::runtime::Error::Ok) {
+      throw std::runtime_error(
+          "EtRuntime: failed to set workspace_sharing_mode option (mode=" +
+          std::to_string(workspaceSharingMode) + ")");
+    }
+    LoadBackendOptionsMap optionsMap;
+    if (optionsMap.set_options("XnnpackBackend", xnnOpts.view()) !=
+        executorch::runtime::Error::Ok) {
+      throw std::runtime_error(
+          "EtRuntime: failed to register XnnpackBackend options in LoadBackendOptionsMap");
+    }
+    loadErr = state_->module.load(optionsMap);
+  } else {
+    loadErr = state_->module.load();
+  }
+  if (loadErr != executorch::runtime::Error::Ok) {
+    throw std::runtime_error("EtRuntime: failed to load .pte: " + ptePath);
+  }
+
+  auto names = state_->module.method_names();
+  if (!names.ok()) {
+    throw std::runtime_error("EtRuntime: failed to read method names from .pte: " + ptePath);
+  }
+  state_->allMethodNames.assign(names->begin(), names->end());
+  std::sort(state_->allMethodNames.begin(), state_->allMethodNames.end());
+
+  // Force-load the requested default method into slot 0 at construction so bad methods, invalid
+  // backend specs, or invalid delegate graphs surface at load rather than at first forward().
+  (void)loadMethodSlot(*state_, methodName);
 }
 
 EtRuntime::~EtRuntime() = default;
 
-MethodMeta EtRuntime::methodMeta() const { return state_->meta; }
+std::vector<std::string> EtRuntime::methodNames() const { return state_->allMethodNames; }
+
+const std::string& EtRuntime::defaultMethodName() const { return state_->methodSlots[0]->name; }
+
+int EtRuntime::loadMethod(const std::string& methodName) {
+  return loadMethodSlot(*state_, methodName);
+}
+
+MethodMeta EtRuntime::methodMeta() const { return state_->methodSlots[0]->meta; }
+
+MethodMeta EtRuntime::methodMeta(int methodId) const {
+  return resolveSlot(*state_, methodId).meta;
+}
 
 size_t EtRuntime::stagingBytes() const {
   size_t total = 0;
-  for (const auto& slot : state_->staging) {
-    total += slot->capacity();
+  for (const auto& methodSlot : state_->methodSlots) {
+    for (const auto& slot : methodSlot->staging) {
+      total += slot->capacity();
+    }
   }
   return total;
 }
@@ -622,31 +657,25 @@ size_t validateShapeAndNbytes(const MethodMeta& meta, size_t i, const InputView&
   return actual;
 }
 
-void runMethodForward(RuntimeState& state, std::span<const InputView> inputs) {
-  auto* method = state.forwardSlot.method;
-  auto& inputSlots = state.forwardSlot.inputSlots;
+void runMethodForward(RuntimeState& state, MethodSlot& methodSlot,
+                      std::span<const InputView> inputs) {
+  auto* method = methodSlot.method;
+  const auto& meta = methodSlot.meta;
+  auto& inputSlots = methodSlot.inputSlots;
 
   for (size_t i = 0; i < inputs.size(); ++i) {
     const auto& in = inputs[i];
 
-    // The dtype has to match the model's before it can be trusted to size anything: `actual` below
-    // is dtypeSize(caller's code) x shape product, so a caller claiming FLOAT32 over a FLOAT16
-    // buffer would compute twice the bytes that are really there. ExecuTorch checks this too
-    // (set_input, method.cpp:1203) but only inside method->set_input(), after the staging copy.
-    // EtSymbolBlock performs the same check in Java; this is the core owning it for every consumer.
-    if (i < state.meta.inputScalarTypes.size() &&
-        in.scalarType != state.meta.inputScalarTypes[i]) {
+    if (i < meta.inputScalarTypes.size() && in.scalarType != meta.inputScalarTypes[i]) {
       throw std::invalid_argument(
-          "EtRuntime: input " + std::to_string(i) + nameSuffix(state.meta, i) +
+          "EtRuntime: input " + std::to_string(i) + nameSuffix(meta, i) +
           " has ScalarType " + std::to_string(static_cast<int>(in.scalarType)) +
           " but the model declares " +
-          std::to_string(static_cast<int>(state.meta.inputScalarTypes[i])));
+          std::to_string(static_cast<int>(meta.inputScalarTypes[i])));
     }
 
     if (i >= inputSlots.size()) {
-      // Caller passed more inputs than the model declares: still validate shape so malformed
-      // inputs report invalid_argument, then reject with the same runtime_error as set_input().
-      (void)validateShapeAndNbytes(state.meta, i, in);
+      (void)validateShapeAndNbytes(meta, i, in);
       throw std::runtime_error("EtRuntime: forward() failed");
     }
 
@@ -656,7 +685,7 @@ void runMethodForward(RuntimeState& state, std::span<const InputView> inputs) {
         std::equal(slot.cachedShape.begin(), slot.cachedShape.end(), in.shape.begin());
 
     if (!shapeHit) {
-      const size_t actual = validateShapeAndNbytes(state.meta, i, in);
+      const size_t actual = validateShapeAndNbytes(meta, i, in);
       const size_t ndim = in.shape.size();
       slot.sizes.resize(ndim);
       slot.dimOrder.resize(ndim);
@@ -681,14 +710,10 @@ void runMethodForward(RuntimeState& state, std::span<const InputView> inputs) {
     }
 
     const size_t actual = slot.cachedNbytes;
-    const bool planned = state.meta.inputMemoryPlanned[i] != 0;
+    const bool planned = meta.inputMemoryPlanned[i] != 0;
     const void* blob = in.data;
     if (!planned) {
-      // Unplanned (borrowed) input: stage into the grow-only, 64-byte-aligned, kStagingPadding-padded
-      // slot. XNNPACK's documented over-read lands in our slack on every microarchitecture, and the
-      // pointer ExecuTorch retains is engine-owned for the lifetime of the Method (§4 lifetime hazard
-      // closed by construction). The memcpy is the accepted safety cost of the borrow path.
-      auto& staging = *state.staging[i];
+      auto& staging = *methodSlot.staging[i];
       const size_t needed = actual + kStagingPadding;
       void* dst = staging.data();
       if (needed > staging.capacity()) {
@@ -706,8 +731,6 @@ void runMethodForward(RuntimeState& state, std::span<const InputView> inputs) {
     slot.impl->set_data(const_cast<void*>(blob));
     const auto err = method->set_input(EValue(executorch::aten::Tensor(&*slot.impl)), i);
     if (planned) {
-      // Method::set_input copied the planned input into its arena; clear the borrowed caller
-      // pointer immediately so RuntimeState never retains a dangling pointer between calls.
       slot.impl->set_data(nullptr);
     }
     if (err != executorch::runtime::Error::Ok) {
@@ -718,9 +741,6 @@ void runMethodForward(RuntimeState& state, std::span<const InputView> inputs) {
   if (method->execute() != executorch::runtime::Error::Ok) {
     throw std::runtime_error("EtRuntime: forward() failed");
   }
-  // A forward that ran re-opens the dump: upstream resets the generator on the first event block
-  // after a finalize, so the cached copy is stale from here on. A forward that threw leaves the
-  // cache intact, so etDump() keeps returning the last completed dump.
   state.dumpFinalized = false;
   state.everForwarded = true;
 }
@@ -748,13 +768,23 @@ void fillOutputViews(executorch::runtime::Method* method, std::vector<OutputView
 
 void EtRuntime::forwardBorrowed(
     std::span<const InputView> inputs, OutputCallback callback, void* userData) {
-  runMethodForward(*state_, inputs);
-  fillOutputViews(state_->forwardSlot.method, state_->forwardSlot.outputViews);
-  callback(userData, {state_->forwardSlot.outputViews.data(),
-                      state_->forwardSlot.outputViews.size()});
+  forwardBorrowed(0, inputs, callback, userData);
+}
+
+void EtRuntime::forwardBorrowed(
+    int methodId, std::span<const InputView> inputs, OutputCallback callback, void* userData) {
+  auto& slot = resolveSlot(*state_, methodId);
+  runMethodForward(*state_, slot, inputs);
+  fillOutputViews(slot.method, slot.outputViews);
+  callback(userData, {slot.outputViews.data(), slot.outputViews.size()});
 }
 
 ForwardResult EtRuntime::forward(std::span<const InputDesc> inputs) {
+  return forward(0, inputs);
+}
+
+ForwardResult EtRuntime::forward(int methodId, std::span<const InputDesc> inputs) {
+  auto& slot = resolveSlot(*state_, methodId);
   constexpr size_t kStackInputs = 64;
   InputView stackViews[kStackInputs];
   std::vector<InputView> heapViews;
@@ -766,9 +796,9 @@ ForwardResult EtRuntime::forward(std::span<const InputDesc> inputs) {
   for (size_t i = 0; i < inputs.size(); ++i) {
     views[i] = InputView{inputs[i].data, inputs[i].shape, inputs[i].scalarType};
   }
-  runMethodForward(*state_, {views, inputs.size()});
+  runMethodForward(*state_, slot, {views, inputs.size()});
   auto fs = std::make_unique<ForwardState>();
-  fillOutputViews(state_->forwardSlot.method, fs->views);
+  fillOutputViews(slot.method, fs->views);
   return ForwardResult(std::move(fs));
 }
 
@@ -912,13 +942,19 @@ TickRatio ticksToNsRatio() {
 
 bool pteUsesBackend(const std::string& ptePath, const std::string& backend) {
   Module probe(ptePath);
-  const auto meta = probe.method_meta("forward");
-  if (!meta.ok()) {
+  const auto names = probe.method_names();
+  if (!names.ok()) {
     throw std::runtime_error(
         "pteUsesBackend: cannot read method metadata from " + ptePath + " (error " +
-        std::to_string(static_cast<int>(meta.error())) + ")");
+        std::to_string(static_cast<int>(names.error())) + ")");
   }
-  return meta->uses_backend(backend.c_str());
+  for (const auto& name : *names) {
+    const auto meta = probe.method_meta(name);
+    if (meta.ok() && meta->uses_backend(backend.c_str())) {
+      return true;
+    }
+  }
+  return false;
 }
 
 namespace {

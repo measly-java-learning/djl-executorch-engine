@@ -85,6 +85,21 @@ public final class TestSupport {
         }
     }
 
+    /** Absolute path to the multi-method fixture (methods: add_one, weighted_sum; no forward). */
+    public static String multiMethodPtePath() {
+        return new File("native/spike/multi_method.pte").getAbsolutePath();
+    }
+
+    /** Skips the test (assumption) if the native lib or multi_method fixture is unavailable. */
+    public static void assumeMultiMethodModelAvailable() {
+        loadNativeLibrary();
+        if (!isModelArtifactAvailable("native/spike/multi_method.pte")) {
+            Assumptions.abort(
+                    "Test model native/spike/multi_method.pte not found"
+                            + " (build it via native/spike/export_multi_method.py).");
+        }
+    }
+
     /**
      * Skips the test (assumption) if the native lib or the unplanned add fixture is unavailable.
      */
