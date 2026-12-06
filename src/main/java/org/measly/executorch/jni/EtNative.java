@@ -24,7 +24,30 @@ public final class EtNative {
     private EtNative() {}
 
     /**
-     * Loads a .pte with explicit file loading strategy.
+     * Loads a .pte with explicit file loading strategy, default method name, and arena sharing.
+     *
+     * @param ptePath path to the model file
+     * @param workspaceSharingMode XNNPACK workspace sharing for this model: 0=Disabled, 1=PerModel,
+     *     2=Global, -1 to send no spec and leave the runtime default in force
+     * @param profiling attach an ETDump event tracer to this model
+     * @param loadMode model file load mode: 0=File, 1=Mmap, 2=MmapUseMlock,
+     *     3=MmapUseMlockIgnoreErrors, 4=MmapUseMadvise
+     * @param methodName default method to load into slot 0 (usually {@code "forward"})
+     * @param shareMemoryArenas share planned activation/mutable arenas across methods in this
+     *     module
+     * @return the native handle
+     */
+    public static native long loadModule(
+            String ptePath,
+            int workspaceSharingMode,
+            boolean profiling,
+            int loadMode,
+            String methodName,
+            boolean shareMemoryArenas);
+
+    /**
+     * Loads a .pte with explicit file loading strategy, default {@code "forward"} method, and
+     * per-method memory arenas.
      *
      * @param ptePath path to the model file
      * @param workspaceSharingMode XNNPACK workspace sharing for this model: 0=Disabled, 1=PerModel,
@@ -34,8 +57,10 @@ public final class EtNative {
      *     3=MmapUseMlockIgnoreErrors, 4=MmapUseMadvise
      * @return the native handle
      */
-    public static native long loadModule(
-            String ptePath, int workspaceSharingMode, boolean profiling, int loadMode);
+    public static long loadModule(
+            String ptePath, int workspaceSharingMode, boolean profiling, int loadMode) {
+        return loadModule(ptePath, workspaceSharingMode, profiling, loadMode, "forward", false);
+    }
 
     /**
      * Loads a .pte using the default {@code File} load mode.
@@ -65,6 +90,9 @@ public final class EtNative {
      * @param debugFilePath file path when dataSinkMode==2; null or empty otherwise
      * @param delegateFilterNames optional delegate intermediate-output name allowlist; may be null
      * @param delegateFilterIds optional delegate intermediate-output integer ID allowlist; may be null
+     * @param methodName default method to load into slot 0 (usually {@code "forward"})
+     * @param shareMemoryArenas share planned activation/mutable arenas across methods in this
+     *     module
      * @return the native handle
      */
     public static native long loadModuleWithProfiling(
@@ -79,7 +107,9 @@ public final class EtNative {
             long debugBufferBytes,
             String debugFilePath,
             String[] delegateFilterNames,
-            int[] delegateFilterIds);
+            int[] delegateFilterIds,
+            String methodName,
+            boolean shareMemoryArenas);
 
     /**
      * Loads a .pte with no event tracer attached.
@@ -156,7 +186,8 @@ public final class EtNative {
     public static native long[] ticksToNsRatio();
 
     /**
-     * Reads the static I/O metadata ExecuTorch captured for {@code forward} at load time.
+     * Reads the static I/O metadata ExecuTorch captured for the default method (slot 0) at load
+     * time.
      *
      * @param handle the native handle
      * @return per-input scalar types, memory-planned flags, and the planned arena size
@@ -165,7 +196,41 @@ public final class EtNative {
     public static native EtMethodMeta methodMeta(long handle);
 
     /**
-     * Total bytes currently held by the runtime's input staging slots.
+     * Reads the static I/O metadata ExecuTorch captured for a loaded method slot.
+     *
+     * @param handle the native handle
+     * @param methodId stable method slot index returned by {@link #loadMethod(long, String)} (0 for
+     *     the default method)
+     * @return per-input scalar types, memory-planned flags, and the planned arena size
+     * @throws IllegalStateException if {@code handle} is 0, i.e. the model has been closed
+     * @throws IllegalArgumentException if {@code methodId} is out of range
+     */
+    public static native EtMethodMeta methodMetaForId(long handle, int methodId);
+
+    /**
+     * Returns the sorted list of all method names declared in the loaded {@code .pte} program.
+     *
+     * @param handle the native handle
+     * @return sorted array of method names
+     * @throws IllegalStateException if {@code handle} is 0, i.e. the model has been closed
+     */
+    public static native String[] methodNames(long handle);
+
+    /**
+     * Idempotently loads and validates a named method from the {@code .pte}, returning its stable
+     * integer method slot ID ({@code 0} for the default method).
+     *
+     * @param handle the native handle
+     * @param methodName name of the method to load
+     * @return stable integer method ID for {@link #forwardMethod} and {@link #methodMetaForId}
+     * @throws IllegalStateException if {@code handle} is 0, i.e. the model has been closed
+     * @throws IllegalArgumentException if {@code methodName} is null, empty, or not present in the
+     *     {@code .pte}
+     */
+    public static native int loadMethod(long handle, String methodName);
+
+    /**
+     * Total bytes currently held by the runtime's input staging slots across all loaded methods.
      *
      * <p>Returns 0 when every input is memory-planned (the export default) — planned inputs are
      * never staged. Callers must not pass a destroyed handle; doing so is a use-after-free.
@@ -177,7 +242,7 @@ public final class EtNative {
     public static native long stagingBytes(long handle);
 
     /**
-     * Runs the model's {@code forward} method on a struct-of-arrays input layout.
+     * Runs the model's default method (slot 0) on a struct-of-arrays input layout.
      *
      * <p>Shapes and scalar types are read on the native side once each, in full, rather than
      * per-input field-by-field -- the only per-input JNI work left is a buffer lookup, which
@@ -199,6 +264,30 @@ public final class EtNative {
      */
     public static native EtTensor[] forward(
             long handle,
+            long[] flatShapes,
+            int[] shapeOffsets,
+            int[] scalarTypes,
+            java.nio.ByteBuffer[] buffers);
+
+    /**
+     * Runs a specific loaded method slot on a struct-of-arrays input layout.
+     *
+     * @param handle the native handle
+     * @param methodId stable method slot index returned by {@link #loadMethod(long, String)} (0 for
+     *     the default method)
+     * @param flatShapes every input's shape dimensions concatenated, outermost-first within each
+     *     input, inputs in position order
+     * @param shapeOffsets length {@code buffers.length + 1}; input {@code i}'s dimensions are
+     *     {@code flatShapes[shapeOffsets[i] .. shapeOffsets[i+1])}
+     * @param scalarTypes one ExecuTorch {@code ScalarType} code per input, in position order
+     * @param buffers one direct {@link java.nio.ByteBuffer} per input, in position order
+     * @return one {@link EtTensor} per method output
+     * @throws IllegalStateException if {@code handle} is 0, i.e. the model has been closed
+     * @throws IllegalArgumentException if {@code methodId} is out of range or any buffer is invalid
+     */
+    public static native EtTensor[] forwardMethod(
+            long handle,
+            int methodId,
             long[] flatShapes,
             int[] shapeOffsets,
             int[] scalarTypes,

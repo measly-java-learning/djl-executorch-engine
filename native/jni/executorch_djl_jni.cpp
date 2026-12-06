@@ -194,9 +194,13 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
 extern "C" JNIEXPORT jlong JNICALL
 Java_org_measly_executorch_jni_EtNative_loadModule(
     JNIEnv* env, jclass, jstring ptePath, jint workspaceSharingMode, jboolean profiling,
-    jint loadMode) {
+    jint loadMode, jstring methodName, jboolean shareMemoryArenas) {
   if (ptePath == nullptr) {
     throwIllegalArgument(env, "ptePath must not be null");
+    return 0;
+  }
+  if (methodName == nullptr) {
+    throwIllegalArgument(env, "methodName must not be null");
     return 0;
   }
   const char* path = env->GetStringUTFChars(ptePath, nullptr);
@@ -205,13 +209,21 @@ Java_org_measly_executorch_jni_EtNative_loadModule(
   }
   std::string p(path);
   env->ReleaseStringUTFChars(ptePath, path);
+
+  const char* method = env->GetStringUTFChars(methodName, nullptr);
+  if (method == nullptr) {
+    return 0;  // OOM: exception already pending
+  }
+  std::string m(method);
+  env->ReleaseStringUTFChars(methodName, method);
+
   try {
     // No workspaceSharingMode range check here: the Java layer emits only -1/0/1/2, and any other
     // value is deliberately passed through so ExecuTorch rejects it at delegate init.
     // et_runtime_test.cpp relies on that to prove the runtime spec reaches the XNNPACK backend.
     return reinterpret_cast<jlong>(new EtRuntime(
         p, static_cast<int>(workspaceSharingMode), profiling == JNI_TRUE,
-        static_cast<measly::et::LoadMode>(loadMode)));
+        static_cast<measly::et::LoadMode>(loadMode), m, shareMemoryArenas == JNI_TRUE));
   } catch (const std::invalid_argument& e) {
     env->ThrowNew(g_illegalArgumentExceptionClass, e.what());
     return 0;
@@ -236,9 +248,15 @@ Java_org_measly_executorch_jni_EtNative_loadModuleWithProfiling(
     jlong debugBufferBytes,
     jstring debugFilePath,
     jobjectArray delegateFilterNames,
-    jintArray delegateFilterIds) {
+    jintArray delegateFilterIds,
+    jstring methodName,
+    jboolean shareMemoryArenas) {
   if (ptePath == nullptr) {
     throwIllegalArgument(env, "ptePath must not be null");
+    return 0;
+  }
+  if (methodName == nullptr) {
+    throwIllegalArgument(env, "methodName must not be null");
     return 0;
   }
   if (etdumpBufferBytes < 0) {
@@ -255,6 +273,13 @@ Java_org_measly_executorch_jni_EtNative_loadModuleWithProfiling(
   }
   std::string p(path);
   env->ReleaseStringUTFChars(ptePath, path);
+
+  const char* method = env->GetStringUTFChars(methodName, nullptr);
+  if (method == nullptr) {
+    return 0;
+  }
+  std::string m(method);
+  env->ReleaseStringUTFChars(methodName, method);
 
   measly::et::ProfilingConfig cfg;
   cfg.enabled = (profilingEnabled == JNI_TRUE);
@@ -312,7 +337,7 @@ Java_org_measly_executorch_jni_EtNative_loadModuleWithProfiling(
   try {
     return reinterpret_cast<jlong>(new EtRuntime(
         p, static_cast<int>(workspaceSharingMode), cfg,
-        static_cast<measly::et::LoadMode>(loadMode)));
+        static_cast<measly::et::LoadMode>(loadMode), m, shareMemoryArenas == JNI_TRUE));
   } catch (const std::invalid_argument& e) {
     env->ThrowNew(g_illegalArgumentExceptionClass, e.what());
     return 0;
@@ -322,20 +347,7 @@ Java_org_measly_executorch_jni_EtNative_loadModuleWithProfiling(
   }
 }
 
-extern "C" JNIEXPORT jobject JNICALL
-Java_org_measly_executorch_jni_EtNative_methodMeta(JNIEnv* env, jclass, jlong handle) {
-  if (handle == 0) {
-    throwIllegalState(env, "methodMeta() on a closed ExecuTorch model (native handle is 0)");
-    return nullptr;
-  }
-  auto* rt = reinterpret_cast<EtRuntime*>(handle);
-  MethodMeta meta;
-  try {
-    meta = rt->methodMeta();
-  } catch (const std::exception& e) {
-    throwJava(env, "methodMeta failed", &e);
-    return nullptr;
-  }
+static jobject buildEtMethodMeta(JNIEnv* env, const MethodMeta& meta) {
   const jsize n = static_cast<jsize>(meta.numInputs);
   jintArray types = env->NewIntArray(n);
   if (types == nullptr) {
@@ -371,14 +383,112 @@ Java_org_measly_executorch_jni_EtNative_methodMeta(JNIEnv* env, jclass, jlong ha
                         static_cast<jlong>(meta.plannedArenaBytes), names);
 }
 
-// Shared by forward(): runs rt->forward(inputs, ...) and marshals the borrowed outputs into a
-// fresh EtTensor[] inside the synchronous callback scope. Returns nullptr with a pending
-// exception on any failure.
-static jobjectArray runForwardAndBuildOutputs(JNIEnv* env, EtRuntime* rt,
+extern "C" JNIEXPORT jobject JNICALL
+Java_org_measly_executorch_jni_EtNative_methodMeta(JNIEnv* env, jclass, jlong handle) {
+  if (handle == 0) {
+    throwIllegalState(env, "methodMeta() on a closed ExecuTorch model (native handle is 0)");
+    return nullptr;
+  }
+  auto* rt = reinterpret_cast<EtRuntime*>(handle);
+  MethodMeta meta;
+  try {
+    meta = rt->methodMeta();
+  } catch (const std::exception& e) {
+    throwJava(env, "methodMeta failed", &e);
+    return nullptr;
+  }
+  return buildEtMethodMeta(env, meta);
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_org_measly_executorch_jni_EtNative_methodMetaForId(
+    JNIEnv* env, jclass, jlong handle, jint methodId) {
+  if (handle == 0) {
+    throwIllegalState(env, "methodMetaForId() on a closed ExecuTorch model (native handle is 0)");
+    return nullptr;
+  }
+  auto* rt = reinterpret_cast<EtRuntime*>(handle);
+  MethodMeta meta;
+  try {
+    meta = rt->methodMeta(static_cast<int>(methodId));
+  } catch (const std::invalid_argument& e) {
+    env->ThrowNew(g_illegalArgumentExceptionClass, e.what());
+    return nullptr;
+  } catch (const std::exception& e) {
+    throwJava(env, "methodMetaForId failed", &e);
+    return nullptr;
+  }
+  return buildEtMethodMeta(env, meta);
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_org_measly_executorch_jni_EtNative_methodNames(JNIEnv* env, jclass, jlong handle) {
+  if (handle == 0) {
+    throwIllegalState(env, "methodNames() on a closed ExecuTorch model (native handle is 0)");
+    return nullptr;
+  }
+  auto* rt = reinterpret_cast<EtRuntime*>(handle);
+  std::vector<std::string> names;
+  try {
+    names = rt->methodNames();
+  } catch (const std::exception& e) {
+    throwJava(env, "methodNames failed", &e);
+    return nullptr;
+  }
+  const jsize n = static_cast<jsize>(names.size());
+  jobjectArray out = env->NewObjectArray(n, g_stringClass, nullptr);
+  if (out == nullptr) {
+    return nullptr;
+  }
+  for (jsize i = 0; i < n; ++i) {
+    jstring jname = env->NewStringUTF(names[static_cast<size_t>(i)].c_str());
+    if (jname == nullptr) {
+      return nullptr;
+    }
+    env->SetObjectArrayElement(out, i, jname);
+    env->DeleteLocalRef(jname);
+  }
+  return out;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_org_measly_executorch_jni_EtNative_loadMethod(
+    JNIEnv* env, jclass, jlong handle, jstring methodName) {
+  if (handle == 0) {
+    throwIllegalState(env, "loadMethod() on a closed ExecuTorch model (native handle is 0)");
+    return -1;
+  }
+  if (methodName == nullptr) {
+    throwIllegalArgument(env, "methodName must not be null");
+    return -1;
+  }
+  const char* method = env->GetStringUTFChars(methodName, nullptr);
+  if (method == nullptr) {
+    return -1;  // OOM: exception already pending
+  }
+  std::string m(method);
+  env->ReleaseStringUTFChars(methodName, method);
+
+  auto* rt = reinterpret_cast<EtRuntime*>(handle);
+  try {
+    return static_cast<jint>(rt->loadMethod(m));
+  } catch (const std::invalid_argument& e) {
+    env->ThrowNew(g_illegalArgumentExceptionClass, e.what());
+    return -1;
+  } catch (const std::exception& e) {
+    throwJava(env, "loadMethod failed", &e);
+    return -1;
+  }
+}
+
+// Shared by forward() and forwardMethod(): runs rt->forward(methodId, inputs, ...) and marshals
+// the borrowed outputs into a fresh EtTensor[] inside the synchronous callback scope. Returns
+// nullptr with a pending exception on any failure.
+static jobjectArray runForwardAndBuildOutputs(JNIEnv* env, EtRuntime* rt, int methodId,
                                                std::span<const InputView> inputs) {
   try {
     jobjectArray jout = nullptr;
-    rt->forward(inputs, [&](std::span<const OutputView> outs) {
+    rt->forward(methodId, inputs, [&](std::span<const OutputView> outs) {
       jsize nOut = static_cast<jsize>(outs.size());
       jout = env->NewObjectArray(nOut, g_etTensorClass, nullptr);
       if (jout == nullptr) {
@@ -424,6 +534,9 @@ static jobjectArray runForwardAndBuildOutputs(JNIEnv* env, EtRuntime* rt,
       }
     });
     return jout;
+  } catch (const std::invalid_argument& e) {
+    env->ThrowNew(g_illegalArgumentExceptionClass, e.what());
+    return nullptr;
   } catch (const std::exception& e) {
     throwJava(env, "ExecuTorch forward() failed", &e);
     return nullptr;
@@ -433,12 +546,9 @@ static jobjectArray runForwardAndBuildOutputs(JNIEnv* env, EtRuntime* rt,
 // Struct-of-arrays input layout: shapes and scalar types are read once each, in full, rather than
 // per-input field-by-field. Stack small-buffer arrays eliminate JNI heap allocations for models
 // up to 64 inputs / 256 total dims; larger models fall back to std::vector.
-extern "C" JNIEXPORT jobjectArray JNICALL
-Java_org_measly_executorch_jni_EtNative_forward(JNIEnv* env, jclass, jlong handle,
-                                                 jlongArray jFlatShapes,
-                                                 jintArray jShapeOffsets,
-                                                 jintArray jScalarTypes,
-                                                 jobjectArray jBuffers) {
+static jobjectArray forwardImpl(JNIEnv* env, jlong handle, jint methodId,
+                                jlongArray jFlatShapes, jintArray jShapeOffsets,
+                                jintArray jScalarTypes, jobjectArray jBuffers) {
   if (handle == 0) {
     throwIllegalState(env, "forward() on a closed ExecuTorch model (native handle is 0)");
     return nullptr;
@@ -517,7 +627,27 @@ Java_org_measly_executorch_jni_EtNative_forward(JNIEnv* env, jclass, jlong handl
     env->DeleteLocalRef(jbuf);
   }
 
-  return runForwardAndBuildOutputs(env, rt, std::span<const InputView>(inputs, nInU));
+  return runForwardAndBuildOutputs(
+      env, rt, static_cast<int>(methodId), std::span<const InputView>(inputs, nInU));
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_org_measly_executorch_jni_EtNative_forward(JNIEnv* env, jclass, jlong handle,
+                                                 jlongArray jFlatShapes,
+                                                 jintArray jShapeOffsets,
+                                                 jintArray jScalarTypes,
+                                                 jobjectArray jBuffers) {
+  return forwardImpl(env, handle, 0, jFlatShapes, jShapeOffsets, jScalarTypes, jBuffers);
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_org_measly_executorch_jni_EtNative_forwardMethod(JNIEnv* env, jclass, jlong handle,
+                                                       jint methodId,
+                                                       jlongArray jFlatShapes,
+                                                       jintArray jShapeOffsets,
+                                                       jintArray jScalarTypes,
+                                                       jobjectArray jBuffers) {
+  return forwardImpl(env, handle, methodId, jFlatShapes, jShapeOffsets, jScalarTypes, jBuffers);
 }
 
 // Frees the runtime and its arena. A handle of 0 is safe -- `delete` on a null pointer is a defined

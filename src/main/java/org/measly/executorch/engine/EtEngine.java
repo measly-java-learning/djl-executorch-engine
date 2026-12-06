@@ -79,6 +79,33 @@ public final class EtEngine extends Engine {
     public static final String LOAD_MODE_PROPERTY = EtLoadMode.PROPERTY;
 
     /**
+     * DJL per-model option selecting the default ExecuTorch method loaded into this model's DJL
+     * {@code Block} (and therefore executed by {@code Predictor.predict()} / {@code
+     * Block.forward()}), e.g. {@code Criteria.optOption(EtEngine.METHOD_NAME_OPTION, "encode")}.
+     * Defaults to {@code "forward"}. An empty/blank value or a method name not present in the
+     * {@code .pte} fails the model load with {@link IllegalArgumentException}.
+     *
+     * <p>Additional methods declared in the same {@code .pte} can be inspected with {@link
+     * EtModel#methodNames()}, eagerly loaded with {@link EtModel#loadMethod(String)}, and executed
+     * with {@link EtModel#forward(String, ai.djl.ndarray.NDList)} while sharing model weights.
+     */
+    public static final String METHOD_NAME_OPTION = EtMultiMethodOptions.METHOD_NAME_OPTION;
+
+    /**
+     * DJL per-model option enabling ExecuTorch's {@code Module} {@code share_memory_arenas} mode,
+     * e.g. {@code Criteria.optOption(EtEngine.SHARE_MEMORY_ARENAS_OPTION, "true")}. Accepted values
+     * are {@code true} and {@code false} (default {@code false}); anything else fails the load with
+     * {@link IllegalArgumentException}.
+     *
+     * <p>When {@code true}, methods loaded from the same multi-method {@code .pte} share planned
+     * activation and shared mutable buffer arenas (sized to the maximum across methods) instead of
+     * allocating separate per-method arenas. Safe under this engine's single-threaded {@link
+     * EtModel} execution contract; methods in the same model must never run concurrently.
+     */
+    public static final String SHARE_MEMORY_ARENAS_OPTION =
+            EtMultiMethodOptions.SHARE_MEMORY_ARENAS_OPTION;
+
+    /**
      * DJL per-model option enabling ExecuTorch event tracing for one model, e.g. {@code
      * Criteria.optOption(EtEngine.PROFILING_OPTION, "true")}. Accepted values are {@code true} and
      * {@code false}; anything else fails the load.
