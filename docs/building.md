@@ -78,7 +78,8 @@ shim is built directly on the host by the same `native/build.sh` — it detects 
 (`uname -s` = `MINGW*`/`MSYS*`) and takes the Windows path. Requirements, all generic (no
 assumptions about VS edition or a specific machine):
 
-- **Visual Studio 2022 with the C++ toolchain** (any edition — Community/Professional/Enterprise).
+- **Visual Studio 2022 or 2026 with the C++ toolchain** (any edition —
+  Community/Professional/Enterprise; CI runs on `windows-2025-vs2026`).
   CI discovers it edition-agnostically via `vswhere -latest -products *` and activates it with
   `Launch-VsDevShell.ps1 -Arch amd64`. `build.sh` does **not** activate VS itself — the caller must
   already have the MSVC dev shell active (it just asserts `cl` and `ninja` are on PATH).

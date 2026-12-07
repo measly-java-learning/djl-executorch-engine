@@ -123,7 +123,7 @@ ExecuTorch checkout needed (network access required).
 
 There is no container on Windows (the manylinux image only bakes the glibc floor for Linux), so the shim is built directly on the host by the same `native/build.sh` — it detects Git-Bash (`uname -s` = `MINGW*`/`MSYS*`) and takes the Windows path. Requirements, all generic (no assumptions about VS edition or a specific machine):
 
-- **Visual Studio 2022 with the C++ toolchain (any edition** — Community/Professional/Enterprise). CI discovers it edition-agnostically via `vswhere -latest -products *` and activates it with `Launch-VsDevShell.ps1 -Arch amd64`. `build.sh` does **not** activate VS itself — the caller must already have the MSVC dev shell active (it just asserts `cl` and `ninja` are on PATH).
+- **Visual Studio 2022 or 2026 with the C++ toolchain (any edition** — Community/Professional/Enterprise; CI runs on `windows-2025-vs2026`). CI discovers it edition-agnostically via `vswhere -latest -products *` and activates it with `Launch-VsDevShell.ps1 -Arch amd64`. `build.sh` does **not** activate VS itself — the caller must already have the MSVC dev shell active (it just asserts `cl` and `ninja` are on PATH).
 - **Ninja** and **CMake** on PATH (both ship with the VS C++ workload).
 - **Git-Bash** to run `build.sh` (invoke it by explicit path so PATH order can't pick WSL's `bash.exe`; use a non-login shell so the profile doesn't reset the VS env).
 - **A JDK for headers only** — set `JAVA_HOME` to any JDK; the build compiles against `include/win32/jni_md.h` and never links `libjvm`. CI binds JDK 8 deliberately (oldest supported `jni.h` = widest runtime compatibility), but any JDK's headers work.
