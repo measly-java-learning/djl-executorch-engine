@@ -312,6 +312,14 @@ jobs:
           .\gradlew.bat :test --tests 'org.measly.executorch.ProfilingIT'
           if ($LASTEXITCODE -ne 0) { throw "ProfilingIT failed (exit $LASTEXITCODE)" }
 
+      # As of pin v1.6.0-2, windows-x86_64 ships ETNPExtras (etnp::lstm custom op), so exercise the
+      # golden-vector LSTM test directly on the Windows runner alongside ProfilingIT.
+      - name: LSTM custom op tests
+        shell: pwsh
+        run: |
+          .\gradlew.bat :test --tests 'org.measly.executorch.LstmModelIT'
+          if ($LASTEXITCODE -ne 0) { throw "LstmModelIT failed (exit $LASTEXITCODE)" }
+
       # The staging sync is done in PowerShell rather than inside bash: a `bash -c` string chaining
       # commands with && does not survive the PowerShell->native-exe quoting, so each Git-Bash call
       # below is one simple command with plain arguments -- the same shape as the CRT check above.

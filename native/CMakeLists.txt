@@ -381,9 +381,9 @@ if(NOT ET_BUILD_QA AND NOT ET_BUILD_BENCH)
     target_link_options(executorch_djl PRIVATE -static-libubsan)
   endif()
 
-  # First-party custom ops (etnp LSTM) ship only in some runtime tarballs (Linux logging). The
+  # First-party custom ops (etnp LSTM) ship in all four platform tarballs as of pin v1.6.0-2. The
   # tarball's self-describing ETNPExtras.cmake declares the imported targets + the whole-archive
-  # helper. Auto-detect by file presence: the Windows tarball omits it, so the op is skipped there
+  # helper. Auto-detect by file presence so custom/older local runtimes without extras still build
   # with no platform branch of our own. Whole-archive is required — the op is a static-init
   # registrar; a plain link GCs the registration out (same failure mode the XNNPACK guard defends).
   if(EXISTS "${ET_INSTALL}/lib/cmake/ETNPExtras/ETNPExtras.cmake")
