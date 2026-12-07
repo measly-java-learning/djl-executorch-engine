@@ -26,7 +26,7 @@ grep -q 'native-build-job.yml' "${WF}" || fail "caller must delegate to the reus
 # Windows shim job: a sibling job in the reusable workflow (not a separate file), so publish.yml's
 # single `uses:` + executorch-libs-* pattern keeps working unchanged.
 grep -q 'build-executorch-shim-windows' "${WFJOB}" || fail "windows shim job missing"
-grep -q 'runs-on: windows-2022'         "${WFJOB}" || fail "windows job must run on windows-2022"
+grep -q 'runs-on: windows-2025-vs2026'  "${WFJOB}" || fail "windows job must run on windows-2025-vs2026"
 grep -q 'vswhere'                       "${WFJOB}" || fail "windows job must discover VS via vswhere"
 grep -q 'products \*'                   "${WFJOB}" || fail "vswhere must be edition-agnostic (-products *)"
 # Discovery is hoisted into one step and shared via $GITHUB_ENV; the consuming steps only activate.
@@ -74,7 +74,7 @@ grep -q 'engine-build@sha256:' .engine-build-image || fail ".engine-build-image 
 # Scoped to the windows job block: the linux job has its own attestation step, so an unscoped grep
 # would stay green even if the windows one regressed.
 windows_job \
-  | grep -q 'logging-windows-x86_64-static' \
+  | grep -q '\${ET_RUNTIME_VARIANT}-windows-x86_64-static' \
   || fail "windows provenance gate must attest the -static tarball"
 
 # The CRT gate is what stands in for the (unavailable) clean-image test, so its absence from the
@@ -87,7 +87,7 @@ windows_job \
 # not contain Catch2. Scoped to build_qa.sh's windows branch — the linux branch neither has nor needs
 # this, so an unscoped grep would stay green if the windows call were deleted.
 awk '/ET_HOST_OS.*=.*"windows"/{f=1} f' native/build_qa.sh \
-  | grep -q 'check_windows_crt.sh native/asan' \
+  | grep -q 'check_windows_crt.sh "\${QA_BUILD_DIR}"' \
   || fail "build_qa.sh windows branch must scan the QA tree (Catch2 CRT)"
 
 # Python is optional; if present, assert the file is valid YAML.
