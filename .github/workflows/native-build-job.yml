@@ -78,7 +78,7 @@ jobs:
           distribution: zulu
           java-version: 17
 
-      - uses: gradle/actions/setup-gradle@v6.4.1
+      - uses: gradle/actions/setup-gradle@v6.5.0
 
       - name: OpenVINO delegate tests
         if: matrix.platform == 'linux-x86_64'
@@ -290,7 +290,7 @@ jobs:
           distribution: zulu
           java-version: 17
 
-      - uses: gradle/actions/setup-gradle@v6.4.1
+      - uses: gradle/actions/setup-gradle@v6.5.0
 
       # Runs HERE, in the job that staged the bundle, for the same reason the Linux row does:
       # build-java-package's download glob does not match the bundle's library filenames, so the
@@ -415,7 +415,7 @@ jobs:
           distribution: zulu
           java-version: 17
 
-      - uses: gradle/actions/setup-gradle@v6.4.1
+      - uses: gradle/actions/setup-gradle@v6.5.0
 
       # The full JVM suite runs HERE: build-java-package is an ubuntu job, so it never loads this
       # dylib, and without this step no CI runner would execute the macOS loader, the .dylib
